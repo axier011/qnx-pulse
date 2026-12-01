@@ -293,7 +293,7 @@ def cmd_deploy(a) -> int:
             sftp = c.open_sftp()
             sftp.put(str(AGENT_BIN), f"{REMOTE_DIR}/pulse_agent")
             sftp.close()
-        except paramiko.SSHException as exc:
+        except (paramiko.SSHException, paramiko.SFTPError, OSError) as exc:
             raise ssh_session_error(exc) from None
         args = f"-i {a.interval} -s {a.payload} -r {a.prio}"
         log("starting agent " + ("as root (sudo: full /proc view, free RT priorities)" if a.root
@@ -622,7 +622,15 @@ def cmd_audit(a) -> int:
 
 
 def cmd_stats(_a) -> int:
-    print(json.dumps(query_stats(), indent=2))
+    d = query_stats()
+    if not isinstance(d, dict):
+        raise PulseError("malformed STATS payload from agent")
+    if "error" in d:
+        print(json.dumps(d, indent=2))
+        return 1
+    if not isinstance(d.get("rtt"), dict):
+        raise PulseError("malformed STATS payload from agent")
+    print(json.dumps(d, indent=2))
     return 0
 
 

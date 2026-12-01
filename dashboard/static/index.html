@@ -146,7 +146,7 @@ const us=v=>(v/1000).toFixed(2);
 
 /* ---------- data ingestion ---------- */
 function onData(d){
-  if (!d || !d.rtt || !Array.isArray(d.rtt.recent_policy)) return;
+  if (!d || !d.rtt || !(Array.isArray(d.rtt.recent_policy) || typeof d.rtt.recent_policy === "string")) return;
   last=d; const r=d.rtt, pol=r.recent_policy;
   stressing=d.channel.stress_active;
   const pureBurst=d.channel.burst_active&&!d.channel.stress_active;   // IPC-only burst: not the pure periodic probe under CPU load

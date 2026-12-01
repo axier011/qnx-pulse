@@ -6,3 +6,4 @@ __pycache__/
 .qnx-pulse/
 
 audit_report.json
+*.qcow2

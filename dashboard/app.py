@@ -83,7 +83,10 @@ def _validate_stats_payload(data) -> bool:
     """True if a STATS document has the fields the dashboard chart needs."""
     return (isinstance(data, dict) and isinstance(data.get("rtt"), dict)
             and isinstance(data["rtt"].get("recent_us"), list)
-            and isinstance(data["rtt"].get("recent_policy"), list))
+            and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in data["rtt"]["recent_us"])
+            and isinstance(data["rtt"].get("recent_policy"), (list, str))
+            and isinstance(data.get("channel"), dict) and isinstance(data.get("system"), dict)
+            and isinstance(data.get("top_processes"), list))
 
 
 def create_app() -> Flask:
