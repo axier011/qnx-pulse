@@ -67,6 +67,8 @@ Measured on QNX 8.0 in QEMU (WHPX, 4 vCPUs): the periodic 50 ms probe during 5 s
 | `SCHED_FIFO` prio 20 | 12.6 µs | **129.8 µs** | 149 µs |
 | `SCHED_OTHER` prio 10 | 950 µs | **7039 µs** | 10 395 µs |
 
+*The dashboard capture (02) shows tail ratio 81.3x / max ratio 200.5x, while this table shows 54x / 70x: they are different runs under stress. As with `PRIORITY_TEST`, every run draws its own samples, so the ratios vary between runs while the shape (SCHED_FIFO tight, SCHED_OTHER long-tailed) stays the same.*
+
 ```
   baseline: inheritance on, no medium load                       mean   316.4  max   321.2 us   server prio 25
   QNX default: inheritance on, medium hog running                mean   318.5  max   350.3 us   server prio 25

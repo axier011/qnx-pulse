@@ -107,8 +107,7 @@ document reports the policy the kernel says is active (`pthread_getschedparam`).
 `DCMD_PROC_INFO` (threads, CPU time), `DCMD_PROC_MAPDEBUG_BASE` (name) and `DCMD_PROC_TIDSTATUS` (thread priorities).
 Reading other users' processes requires root, which is why `deploy` starts the agent with `sudo` (use `--no-root` to opt out).
 
-Build manually if you like (the CLI does the same, and `python cli/qnx_pulse.py build` creates `build/` for you).
-`build/` is not versioned, so in a clean clone create it first:
+Build manually if you like (the CLI does the same). `python cli/qnx_pulse.py build` creates `build/` automatically; the manual `qcc` command does not, and `build/` is not versioned, so in a clean clone run `mkdir -p build` first:
 
 ```bash
 source /c/qnx800/qnxsdp-env.sh
@@ -182,6 +181,8 @@ The page shows the RTT timeline (log scale; **green = SCHED_FIFO, amber = SCHED_
 stress windows shaded), percentile tiles, a per-policy determinism table, the priority-inheritance card, QNX system metrics and a
 live table of the active processes. A terminal view is available with `python cli/qnx_pulse.py watch`.
 
+![Dashboard: SCHED_FIFO vs SCHED_OTHER latency under stress](../docs/images/02_policy_comparison_dashboard.png)
+
 ## 9. Experiment 1 – `SCHED_FIFO` vs `SCHED_OTHER` under CPU stress
 
 Goal: show that a real-time priority protects IPC latency when the machine is saturated.
@@ -228,6 +229,8 @@ Expected output:
   inversion avoided: True  (max latency x86.8 without inheritance)
 ```
 
+![Priority inheritance proof: max 341 us with inheritance vs 36.92 ms without, 108.2x](../docs/images/03_priority_inheritance_proof.png)
+
 Reading it: the 300 µs floor is the artificial work the server does. With inheritance the server is observed at priority **25**
 (the client's) and the hog barely matters (+30 µs). Without it the server stays at 10, waits for the hog's 30 ms slice and the
 high-priority client sees up to ~30 ms. The kernel solved the inversion with no locks and no application code.
@@ -270,6 +273,8 @@ Safety Slack = deadline_us - R_wcrt
 ```bash
 python cli/qnx_pulse.py audit --with-stress --json-out audit_report.json
 ```
+
+![WCRT certification: PASS](../docs/images/01_wcrt_certification_pass.png)
 
 Expected output (your numbers will differ slightly):
 

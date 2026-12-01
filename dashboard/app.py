@@ -73,6 +73,12 @@ def _down() -> None:
     core.cmd_down(argparse.Namespace())
 
 
+def _agent_error(e: Exception):
+    """Clean JSON error: 502 for a malformed agent reply, 503 when the agent is unreachable."""
+    bad_payload = isinstance(e, (core.PulseError, ValueError))
+    return jsonify(error=str(e)), (502 if bad_payload else 503)
+
+
 def create_app() -> Flask:
     app = Flask(__name__, static_folder=None)
 
@@ -95,8 +101,8 @@ def create_app() -> Flask:
     def stats():
         try:
             return jsonify(core.query_stats())
-        except OSError as e:
-            return jsonify(error=str(e)), 503
+        except (OSError, ValueError, core.PulseError) as e:
+            return _agent_error(e)
 
     @app.get("/api/stream")
     def stream():
@@ -105,7 +111,7 @@ def create_app() -> Flask:
                 try:
                     for d in core.stream_stats(250):
                         yield f"data: {json.dumps(d, separators=(',', ':'))}\n\n"
-                except (OSError, ValueError) as e:
+                except (OSError, ValueError, core.PulseError) as e:
                     yield f"event: agent_down\ndata: {json.dumps({'error': str(e)})}\n\n"
                     time.sleep(2)
         return Response(gen(), mimetype="text/event-stream",
@@ -115,14 +121,14 @@ def create_app() -> Flask:
     def burst():
         try:
             return jsonify(core.send_burst(5000, 4096))
-        except (OSError, ValueError) as e:
-            return jsonify(error=str(e)), 503
+        except (OSError, ValueError, core.PulseError) as e:
+            return _agent_error(e)
 
     def _agent(line: str, timeout: float = 15.0):
         try:
             return jsonify(core.agent_cmd(line, timeout))
-        except (OSError, ValueError) as e:
-            return jsonify(error=str(e)), 503
+        except (OSError, ValueError, core.PulseError) as e:
+            return _agent_error(e)
 
     @app.post("/api/policy")
     def policy():
@@ -143,8 +149,8 @@ def create_app() -> Flask:
     def report():
         try:
             d = core.query_stats()
-        except OSError as e:
-            return jsonify(error=str(e)), 503
+        except (OSError, ValueError, core.PulseError) as e:
+            return _agent_error(e)
         # the priority-test result lives only at the top level (not duplicated inside "agent")
         priority_test = d.pop("priority_test", None)
         body = {"generated_by": "qnx-pulse", "generated_at_epoch": time.time(),

@@ -240,6 +240,9 @@ def ssh_connect(timeout: float = 15):
     except paramiko.ssh_exception.AuthenticationException:
         raise PulseError(f"SSH authentication failed on {SSH_HOST}:{SSH_PORT} "
                          "\u2014 check QNX_PULSE_USER and QNX_PULSE_PASSWORD") from None
+    except paramiko.SSHException as exc:
+        raise PulseError(f"SSH protocol error on {SSH_HOST}:{SSH_PORT} "
+                         f"(is sshd running on that port?): {exc}") from None
     return c
 
 
@@ -300,6 +303,17 @@ def cmd_deploy(a) -> int:
 
 
 # ---- agent client -----------------------------------------------------------
+def parse_agent_json(raw):
+    """Parse one JSON document from the agent; PulseError (no traceback) if malformed."""
+    try:
+        doc = json.loads(raw)
+    except ValueError:                          # includes json.JSONDecodeError
+        raise PulseError("invalid or truncated JSON response from agent") from None
+    if not isinstance(doc, dict):
+        raise PulseError("invalid or truncated JSON response from agent")
+    return doc
+
+
 def query_stats(timeout: float = 5.0) -> dict:
     with socket.create_connection(("127.0.0.1", AGENT_PORT), timeout=timeout) as s:
         s.sendall(b"STATS\n")
@@ -309,7 +323,7 @@ def query_stats(timeout: float = 5.0) -> dict:
             if not chunk:
                 raise OSError("agent closed the connection")
             buf += chunk
-    return json.loads(buf)
+    return parse_agent_json(buf)
 
 
 def stream_stats(period_ms: int = 250):
@@ -326,13 +340,13 @@ def stream_stats(period_ms: int = 250):
             while b"\n" in buf:
                 line, buf = buf.split(b"\n", 1)
                 if line.strip():
-                    yield json.loads(line)
+                    yield parse_agent_json(line)
 
 
 def send_burst(ms: int = 5000, payload: int = 4096) -> dict:
     with socket.create_connection(("127.0.0.1", AGENT_PORT), timeout=5) as s:
         s.sendall(f"BURST {ms} {payload}\n".encode())
-        return json.loads(s.makefile().readline())
+        return parse_agent_json(s.makefile().readline())
 
 
 def cmd_burst(a) -> int:
@@ -344,7 +358,7 @@ def agent_cmd(line: str, timeout: float = 15.0) -> dict:
     """Send one command line to the agent and return its JSON reply."""
     with socket.create_connection(("127.0.0.1", AGENT_PORT), timeout=timeout) as s:
         s.sendall(line.encode() + b"\n")
-        return json.loads(s.makefile().readline())
+        return parse_agent_json(s.makefile().readline())
 
 
 def cmd_policy(a) -> int:
@@ -357,13 +371,38 @@ def cmd_stress(_a) -> int:
     return 0
 
 
-def cmd_priority(_a) -> int:
-    resp = agent_cmd("PRIORITY_TEST", 60)
+def priority_result(resp: dict) -> dict:
+    """Validated priority_test payload, or PulseError."""
     if "error" in resp:
-        raise PulseError(resp["error"])
-    r = resp.get("priority_test") or {}
-    if "error" in r or "trials" not in r:
-        raise PulseError(r.get("error", "priority test returned no result"))
+        raise PulseError(str(resp["error"]))
+    r = resp.get("priority_test")
+    if isinstance(r, dict) and "error" in r:
+        raise PulseError(str(r["error"]))
+    need = ("name", "min_us", "mean_us", "max_us", "server_prio_seen")
+    if (not isinstance(r, dict) or not isinstance(r.get("trials"), list) or not r["trials"]
+            or len(r["trials"]) < 3
+            or not all(isinstance(t, dict) and all(k in t for k in need) for t in r["trials"])
+            or not all(k in r for k in ("inversion_avoided", "slowdown_without_inheritance", "verdict"))):
+        raise PulseError("malformed priority_test payload from agent")
+    return r
+
+
+def wakeup_result(resp: dict) -> dict:
+    """Validated wakeup_test payload, or PulseError."""
+    if "error" in resp:
+        raise PulseError(str(resp["error"]))
+    w = resp.get("wakeup_test")
+    if isinstance(w, dict) and "error" in w:
+        raise PulseError("wakeup test: " + str(w["error"]))
+    need = ("period_us", "samples", "priority", "min_jitter_us", "mean_jitter_us", "stddev_us",
+            "p50_jitter_us", "p99_jitter_us", "max_jitter_us")
+    if not isinstance(w, dict) or not all(k in w for k in need):
+        raise PulseError("malformed wakeup_test payload from agent")
+    return w
+
+
+def cmd_priority(_a) -> int:
+    r = priority_result(agent_cmd("PRIORITY_TEST", 60))
     for t in r["trials"]:
         print(f"  {t['name']:<68} min {t['min_us']:8.1f}  mean {t['mean_us']:8.1f}  "
               f"max {t['max_us']:8.1f} us   server prio {t['server_prio_seen']}")
@@ -374,12 +413,7 @@ def cmd_priority(_a) -> int:
 
 
 def cmd_wakeup(a) -> int:
-    r = agent_cmd(f"WAKEUP_TEST {a.period_us} {a.samples}", 60)
-    if "error" in r:
-        raise PulseError(r["error"])
-    w = r["wakeup_test"]
-    if "error" in w:
-        raise PulseError(w["error"])
+    w = wakeup_result(agent_cmd(f"WAKEUP_TEST {a.period_us} {a.samples}", 60))
     print(f"  kernel timer wake-up jitter  (period {w['period_us']} us, {w['samples']} samples, "
           f"SCHED_FIFO prio {w['priority']})")
     for k, label in (("min_jitter_us", "min"), ("mean_jitter_us", "mean"), ("stddev_us", "stddev"),
@@ -413,17 +447,17 @@ def cmd_audit(a) -> int:
         agent_cmd("STRESS_CPU")
         time.sleep(0.3)
     log(f"WAKEUP_TEST {a.wakeup_period_us} {a.wakeup_samples}")
-    wk = agent_cmd(f"WAKEUP_TEST {a.wakeup_period_us} {a.wakeup_samples}", 60).get("wakeup_test", {})
-    if "error" in wk:
-        raise PulseError("wakeup test: " + wk["error"])
+    wk = wakeup_result(agent_cmd(f"WAKEUP_TEST {a.wakeup_period_us} {a.wakeup_samples}", 60))
     log("PRIORITY_TEST")
-    pt = agent_cmd("PRIORITY_TEST", 90).get("priority_test") or {}
-    if "trials" not in pt:
-        raise PulseError("priority test failed: " + json.dumps(pt))
+    pt = priority_result(agent_cmd("PRIORITY_TEST", 90))
     if a.with_stress:
         time.sleep(5.3)                       # let the stress window end so its samples are in the ring
     st = query_stats()
-    rtt = st["rtt"]
+    rtt = st.get("rtt")
+    if not isinstance(rtt, dict) or not all(k in rtt for k in (
+            "p50_ns", "p90_ns", "p99_ns", "p999_ns", "mean_ns", "stddev_ns", "window_min_ns",
+            "window_max_ns", "jitter_ns", "policy_window")):
+        raise PulseError("malformed STATS payload from agent")
     c_ipc = rtt["p99_ns"] / 1000.0
     j_wk = wk["p99_jitter_us"]
     trial = pt["trials"][1]                   # inheritance ON, medium hog running
