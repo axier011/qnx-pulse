@@ -109,6 +109,7 @@ static volatile int      g_policy_fifo    = 0;
 static volatile uint64_t g_burst_until_ns = 0;
 static volatile int      g_burst_payload  = 64;
 static volatile uint64_t g_burst_count    = 0;
+static volatile uint64_t g_burst_msgs     = 0;   /* messages sent by burst threads */
 static volatile uint64_t g_stress_until_ns = 0;
 static volatile uint64_t g_stress_count   = 0;
 
@@ -220,9 +221,8 @@ static void *prober_thread(void *arg)
 
     while (g_run) {
         uint64_t t0, t1, ns;
-        int bursting = now_ns() < g_burst_until_ns;
         int pol = g_policy_fifo;
-        len = offsetof(ping_msg_t, payload) + (size_t)(bursting ? g_burst_payload : g_payload);
+        len = offsetof(ping_msg_t, payload) + (size_t)g_payload;
         msg.seq = ++seq;
         t0 = ClockCycles();
         msg.t_send_cycles = t0;
@@ -243,7 +243,7 @@ static void *prober_thread(void *arg)
             pthread_mutex_unlock(&g_lock);
             if (g_verbose) printf("seq=%u rtt=%llu ns\n", seq, (unsigned long long)ns);
         }
-        if (bursting) sleep_us(10); else nanosleep(&ts, NULL);
+        nanosleep(&ts, NULL);                 /* always the pure periodic probe */
     }
     ConnectDetach(g_coid);
     return NULL;
@@ -261,15 +261,56 @@ static void *cpu_worker(void *arg)
     return NULL;
 }
 
+/* IPC burst: a dedicated thread hammers the same channel back-to-back, so the periodic
+ * prober keeps its 50 ms cadence and its samples stay a clean "probe under load" series.
+ * The burst thread's own round trips are NOT recorded in the RTT ring. */
+static void *burst_thread(void *arg)
+{
+    ping_msg_t msg;
+    ping_reply_t rep;
+    uint64_t until = g_burst_until_ns;
+    size_t len = offsetof(ping_msg_t, payload) + (size_t)g_burst_payload;
+    int coid;
+    (void)arg;
+
+    set_policy(pthread_self(), g_policy_fifo, g_rt_prio);   /* same class as the measured threads */
+    coid = ConnectAttach(0, 0, g_chid, _NTO_SIDE_CHANNEL, 0);
+    if (coid == -1) return NULL;
+    memset(&msg, 0xA5, sizeof(msg));
+    msg.type = MSG_PING;
+    while (g_run && now_ns() < until) {
+        msg.seq++;
+        if (MsgSend(coid, &msg, len, &rep, sizeof(rep)) != -1) g_burst_msgs++;
+        sleep_us(10);
+    }
+    ConnectDetach(coid);
+    return NULL;
+}
+
+/* returns 0 started, -1 a burst is already running */
+static int start_burst(int ms, int bytes)
+{
+    pthread_t t;
+    pthread_attr_t at;
+    if (now_ns() < g_burst_until_ns) return -1;
+    g_burst_payload  = bytes;
+    g_burst_until_ns = now_ns() + (uint64_t)ms * 1000000ull;
+    g_burst_count++;
+    pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&t, &at, burst_thread, NULL) != 0) g_burst_until_ns = 0;
+    pthread_attr_destroy(&at);
+    return 0;
+}
+
 /* returns 0 started, -1 already running */
 static int start_stress(void)
 {
     int i;
     if (now_ns() < g_stress_until_ns) return -1;
     g_stress_until_ns = now_ns() + (uint64_t)STRESS_MS * 1000000ull;
-    g_burst_payload   = 1024;
-    g_burst_until_ns  = g_stress_until_ns;         /* IPC burst for the same window */
     g_stress_count++;
+    start_burst(STRESS_MS, 1024);                  /* IPC burst for the same window (if none running) */
     for (i = 0; i < STRESS_WORKERS; i++) {
         pthread_t t;
         pthread_attr_t at;
@@ -637,12 +678,12 @@ static int build_json(char *out, size_t cap)
 
     ADD("\"channel\":{\"chid\":%d,\"coid\":%d,\"interval_ms\":%d,\"payload_bytes\":%d,"
         "\"rt_sched\":%s,\"cycles_per_sec\":%llu,"
-        "\"burst_active\":%s,\"burst_payload_bytes\":%d,\"bursts\":%llu,"
+        "\"burst_active\":%s,\"burst_payload_bytes\":%d,\"bursts\":%llu,\"burst_msgs\":%llu,"
         "\"stress_active\":%s,\"stress_workers\":%d,\"stress_runs\":%llu},",
         g_chid, g_coid, g_interval_ms, g_payload,
         g_policy_fifo ? "true" : "false", (unsigned long long)g_cps,
         now_ns() < g_burst_until_ns ? "true" : "false", g_burst_payload,
-        (unsigned long long)g_burst_count,
+        (unsigned long long)g_burst_count, (unsigned long long)g_burst_msgs,
         now_ns() < g_stress_until_ns ? "true" : "false", STRESS_WORKERS,
         (unsigned long long)g_stress_count);
 
@@ -789,11 +830,12 @@ static void *client_thread(void *arg)
             if (ms > 60000) ms = 60000;
             if (bytes < 0) bytes = 0;
             if (bytes > MAX_PAYLOAD) bytes = MAX_PAYLOAD;
-            g_burst_payload = bytes;
-            g_burst_until_ns = now_ns() + (uint64_t)ms * 1000000ull;
-            g_burst_count++;
-            len = snprintf(json, JSON_BUF,
-                "{\"burst\":\"started\",\"ms\":%d,\"payload_bytes\":%d}", ms, bytes);
+            {
+                int rc = start_burst(ms, bytes);
+                len = snprintf(json, JSON_BUF, rc == 0
+                    ? "{\"burst\":\"started\",\"ms\":%d,\"payload_bytes\":%d}"
+                    : "{\"burst\":\"busy\",\"ms\":%d,\"payload_bytes\":%d}", ms, bytes);
+            }
             if (reply(fd, json, len) < 0) break;
         } else if (strncasecmp(req, "QUIT", 4) == 0) {
             break;

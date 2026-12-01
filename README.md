@@ -46,12 +46,12 @@ python cli/qnx_pulse.py stress
 python cli/qnx_pulse.py priority-test     # priority-inheritance experiment
 ```
 
-Measured on QNX 8.0 in QEMU (WHPX, 4 vCPUs), 5 s of stress each:
+Measured on QNX 8.0 in QEMU (WHPX, 4 vCPUs): the periodic 50 ms probe during 5 s of stress each (tail ratio 54×, max-latency ratio 70×):
 
 | Policy | p50 | p99 | max |
 |---|---|---|---|
-| `SCHED_FIFO` prio 20 | 7.8 µs | **20.5 µs** | 83 µs |
-| `SCHED_OTHER` prio 10 | 2566 µs | **6765 µs** | 11 966 µs |
+| `SCHED_FIFO` prio 20 | 12.6 µs | **129.8 µs** | 149 µs |
+| `SCHED_OTHER` prio 10 | 950 µs | **7039 µs** | 10 395 µs |
 
 ```
   baseline: inheritance on, no medium load                       mean   316.4  max   321.2 us   server prio 25

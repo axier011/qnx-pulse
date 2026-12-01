@@ -49,6 +49,9 @@
   .card h2 .sp{flex:1}
   .card h2 label{font-weight:400;text-transform:none;letter-spacing:0;cursor:pointer}
   canvas{width:100%;height:290px;display:block}
+  .grid2>.card{min-height:360px;display:flex;flex-direction:column}
+  .cv{flex:1 1 auto;min-height:290px;position:relative}
+  .cv>canvas{position:absolute;inset:0;width:100%;height:100%}
   .legend{display:flex;gap:16px;font-size:12px;color:var(--mute);margin-top:6px;flex-wrap:wrap}
   .dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px;vertical-align:-1px}
   table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
@@ -94,8 +97,8 @@
 
   <section class="grid2">
     <div class="card">
-      <h2>Round-trip time per MsgSend (<span style="text-transform:none">µs</span>) <span class="sp"></span><label><input type="checkbox" id="logy" checked> log scale</label></h2>
-      <canvas id="line"></canvas>
+      <h2><span class="ttl">Round-trip time per MsgSend (<span style="text-transform:none">µs</span>)</span> <span class="sp"></span><label><input type="checkbox" id="logy" checked> log scale</label></h2>
+      <div class="cv"><canvas id="line"></canvas></div>
       <div class="legend">
         <span><i class="dot" style="background:var(--fifo)"></i>SCHED_FIFO (RT, prio 20)</span>
         <span><i class="dot" style="background:var(--other)"></i>SCHED_OTHER (prio 10)</span>
@@ -134,9 +137,8 @@
 const $=s=>document.querySelector(s), esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const MAXPTS=6000, BUCKET=1000;
 let policyBuckets={fifo:newBucket(),other:newBucket()};
-function newBucket(){return{samples:[],n:0,max:0};}
-function addToBucket(f,v){const b=f?policyBuckets.fifo:policyBuckets.other;
-  b.samples.push(v);if(b.samples.length>BUCKET)b.samples.shift();b.n++;if(v>b.max)b.max=v;}
+function newBucket(){return{samples:[]};}
+function addToBucket(f,v){const b=f?policyBuckets.fifo:policyBuckets.other;b.samples.push(v);if(b.samples.length>BUCKET)b.samples.shift();}
 let hist=[], lastTotal=null, last=null, stressing=false;
 const css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 const U='<span style="text-transform:none">µs</span>';
@@ -146,14 +148,15 @@ const us=v=>(v/1000).toFixed(2);
 function onData(d){
   last=d; const r=d.rtt, pol=r.recent_policy;
   stressing=d.channel.stress_active;
+  const pureBurst=d.channel.burst_active&&!d.channel.stress_active;   // IPC-only burst: not the pure periodic probe under CPU load
   if(lastTotal===null||r.samples_total<lastTotal){hist=[];lastTotal=r.samples_total-r.recent_us.length;}
   const n=Math.min(r.samples_total-lastTotal,r.recent_us.length), k=r.recent_us.length-n;
-  for(let i=k;i<r.recent_us.length;i++){const f=pol[i]==="F";hist.push({v:r.recent_us[i],f:f,s:stressing});addToBucket(f,r.recent_us[i]);}
+  for(let i=k;i<r.recent_us.length;i++){const f=pol[i]==="F";hist.push({v:r.recent_us[i],f:f,s:stressing});if(!pureBurst)addToBucket(f,r.recent_us[i]);}
   lastTotal=r.samples_total; if(hist.length>MAXPTS) hist=hist.slice(-MAXPTS);
   render(d);
 }
 function pctl(a,p){if(!a.length)return 0;const s=[...a].sort((x,y)=>x-y);return s[Math.min(s.length-1,Math.ceil(p/100*s.length)-1)];}
-function statsOf(f){const b=f?policyBuckets.fifo:policyBuckets.other,a=b.samples;return{n:b.n,window:a.length,p50:pctl(a,50),p99:pctl(a,99),max:b.max};}
+function statsOf(f){const a=(f?policyBuckets.fifo:policyBuckets.other).samples;return{n:a.length,p50:pctl(a,50),p99:pctl(a,99),max:a.length?Math.max(...a):0};}
 
 /* ---------- rendering ---------- */
 function render(d){
@@ -185,7 +188,7 @@ function render(d){
   const both=F.n&&O.n&&F.p99>0&&F.max>0, tail=both?O.p99/F.p99:0, mx=both?O.max/F.max:0;
   $("#ratio").innerHTML=`<div class="box"><div class="k">Tail ratio (p99 OTHER / p99 FIFO)</div><div class="v">${both?tail.toFixed(1)+"×":"–"}</div></div>
     <div class="box"><div class="k">Max latency (OTHER / FIFO)</div><div class="v">${both?mx.toFixed(1)+"×":"–"}</div></div>`;
-  $("#cmpnote").textContent=both?`Max latency: FIFO ${F.max.toFixed(0)} µs vs OTHER ${O.max.toFixed(0)} µs. Stats persist (last ${BUCKET} samples per policy, max since reset) until Reset Stats.`
+  $("#cmpnote").textContent=both?`Max latency: FIFO ${F.max.toFixed(0)} µs vs OTHER ${O.max.toFixed(0)} µs. Periodic 50 ms probe only (IPC-burst samples excluded); last ${BUCKET} samples per policy are kept until Reset Stats.`
     :"Run the stress under SCHED_OTHER and under SCHED_FIFO to fill both rows (they are kept until Reset Stats).";
   if(d.priority_test) renderPT(d.priority_test);
   drawLine(); drawHist();
