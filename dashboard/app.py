@@ -1,0 +1,168 @@
+"""qnx-pulse web dashboard (Flask).
+
+Run:  python dashboard/app.py          (or: python cli/qnx_pulse.py dashboard)
+Open: http://127.0.0.1:8765
+
+Endpoints
+  GET  /              single-page UI (static/index.html, no external assets)
+  GET  /api/status    {qemu, agent, job}
+  GET  /api/stats     one JSON sample straight from the QNX agent
+  GET  /api/stream    Server-Sent Events, one agent sample per event
+  POST /api/policy    {"policy": "fifo"|"other"}  hot-switch the measuring threads' scheduling policy
+  POST /api/stress    4 CPU hogs + IPC burst for 5 s (STRESS_CPU)
+  POST /api/priority-test   priority-inheritance experiment (blocks ~1 s, returns the result)
+  GET  /api/report    downloadable JSON report (telemetry + last priority test)
+  POST /api/burst     5 s stress burst (back-to-back MsgSend, 4096 B payload)
+  POST /api/up        build + boot QNX in QEMU + deploy pulse_agent (background job)
+  POST /api/down      stop agent + QEMU
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import threading
+import time
+from pathlib import Path
+
+from flask import Flask, Response, jsonify, request, send_from_directory
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "cli"))
+import qnx_pulse as core  # noqa: E402
+
+_job = {"state": "idle", "log": [], "error": None}
+_job_lock = threading.Lock()
+
+
+def _job_log(msg: str) -> None:
+    _job["log"] = (_job["log"] + [msg])[-40:]
+
+
+def _run_job(name: str, fn) -> bool:
+    with _job_lock:
+        if _job["state"] == "running":
+            return False
+        _job.update(state="running", log=[f"{name}: started"], error=None)
+
+    def work():
+        try:
+            fn()
+            _job["state"] = "done"
+            _job_log(f"{name}: done")
+        except Exception as e:          # noqa: BLE001
+            _job.update(state="error", error=str(e))
+            _job_log(f"{name}: FAILED {e}")
+
+    threading.Thread(target=work, daemon=True).start()
+    return True
+
+
+def _up() -> None:
+    ns = argparse.Namespace(memory="2G", cpus=4, timeout=240, persist=False,
+                            interval=50, payload=64, prio=20, root=True)
+    _job_log("building agent (qcc -Vgcc_ntox86_64)")
+    core.cmd_build(ns)
+    _job_log("booting QNX 8.0 in QEMU")
+    core.cmd_boot(ns)
+    _job_log("deploying pulse_agent")
+    core.cmd_deploy(ns)
+
+
+def _down() -> None:
+    core.cmd_down(argparse.Namespace())
+
+
+def create_app() -> Flask:
+    app = Flask(__name__, static_folder=None)
+
+    @app.get("/")
+    def index():
+        return send_from_directory(HERE / "static", "index.html")
+
+    @app.get("/api/status")
+    def status():
+        agent = None
+        try:
+            d = core.query_stats(2)
+            agent = {"version": d["version"], "samples": d["rtt"]["samples_total"]}
+        except Exception:               # noqa: BLE001
+            pass
+        return jsonify(qemu=bool(core.qemu_pid()), agent=agent, job=_job)
+
+    @app.get("/api/stats")
+    def stats():
+        try:
+            return jsonify(core.query_stats())
+        except OSError as e:
+            return jsonify(error=str(e)), 503
+
+    @app.get("/api/stream")
+    def stream():
+        def gen():
+            while True:
+                try:
+                    for d in core.stream_stats(250):
+                        yield f"data: {json.dumps(d, separators=(',', ':'))}\n\n"
+                except (OSError, ValueError) as e:
+                    yield f"event: agent_down\ndata: {json.dumps({'error': str(e)})}\n\n"
+                    time.sleep(2)
+        return Response(gen(), mimetype="text/event-stream",
+                        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    @app.post("/api/burst")
+    def burst():
+        try:
+            return jsonify(core.send_burst(5000, 4096))
+        except (OSError, ValueError) as e:
+            return jsonify(error=str(e)), 503
+
+    def _agent(line: str, timeout: float = 15.0):
+        try:
+            return jsonify(core.agent_cmd(line, timeout))
+        except (OSError, ValueError) as e:
+            return jsonify(error=str(e)), 503
+
+    @app.post("/api/policy")
+    def policy():
+        want = str((request.get_json(silent=True) or {}).get("policy", "")).lower()
+        if want not in ("fifo", "other"):
+            return jsonify(error="policy must be 'fifo' or 'other'"), 400
+        return _agent("POLICY " + want)
+
+    @app.post("/api/stress")
+    def stress():
+        return _agent("STRESS_CPU")
+
+    @app.post("/api/priority-test")
+    def priority_test():
+        return _agent("PRIORITY_TEST", 60)
+
+    @app.get("/api/report")
+    def report():
+        try:
+            d = core.query_stats()
+        except OSError as e:
+            return jsonify(error=str(e)), 503
+        body = {"generated_by": "qnx-pulse", "generated_at_epoch": time.time(),
+                "agent": d, "priority_test": d.get("priority_test")}
+        return Response(json.dumps(body, indent=2), mimetype="application/json",
+                        headers={"Content-Disposition": "attachment; filename=qnx-pulse-report.json"})
+
+    @app.post("/api/up")
+    def up():
+        return jsonify(started=_run_job("up", _up)), 202
+
+    @app.post("/api/down")
+    def down():
+        return jsonify(started=_run_job("down", _down)), 202
+
+    return app
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8765)
+    args = ap.parse_args()
+    create_app().run(host=args.host, port=args.port, threaded=True)

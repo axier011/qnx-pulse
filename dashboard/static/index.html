@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>qnx-pulse · real-time analyzer</title>
+<style>
+  :root{
+    --bg:#0b0f14;--panel:#121923;--panel2:#0f151d;--line:#222d3b;--fg:#e6edf3;--mute:#8696a9;
+    --acc:#4aa8ff;--fifo:#10b981;--other:#f59e0b;--bad:#ef4444;--stress:rgba(239,68,68,.10);
+  }
+  @media (prefers-color-scheme:light){:root{
+    --bg:#f3f6fa;--panel:#fff;--panel2:#f7f9fc;--line:#dbe3ec;--fg:#14202c;--mute:#5b6b7c;
+    --acc:#0b72c4;--fifo:#0a9a6b;--other:#c77700;--bad:#d03434;--stress:rgba(208,52,52,.09);}}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,"Segoe UI",sans-serif}
+  header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:12px 20px;border-bottom:1px solid var(--line);background:var(--panel2)}
+  h1{font-size:17px;margin:0;letter-spacing:.3px}
+  h1 span{color:var(--mute);font-weight:400;font-size:12px;margin-left:8px}
+  .pill{padding:3px 10px;border-radius:99px;border:1px solid var(--line);color:var(--mute);font-size:12px;white-space:nowrap}
+  .pill.ok{color:var(--fifo);border-color:var(--fifo)} .pill.bad{color:var(--bad);border-color:var(--bad)}
+  .pill.fifo{color:var(--fifo);border-color:var(--fifo)} .pill.other{color:var(--other);border-color:var(--other)}
+  .sp{flex:1}
+  button{background:var(--panel);color:var(--fg);border:1px solid var(--line);padding:7px 14px;border-radius:6px;cursor:pointer;font:inherit}
+  button:hover:not(:disabled){border-color:var(--acc)} button:disabled{opacity:.5;cursor:default}
+  button.seg{border-radius:0;margin:0;border-right-width:0} button.seg:first-child{border-radius:6px 0 0 6px}
+  button.seg:last-child{border-radius:0 6px 6px 0;border-right-width:1px}
+  button.seg.on.fifo{background:var(--fifo);border-color:var(--fifo);color:#04120c;font-weight:600}
+  button.seg.on.other{background:var(--other);border-color:var(--other);color:#1a1100;font-weight:600}
+  button.danger{border-color:var(--bad);color:var(--bad)} button.danger:hover:not(:disabled){background:var(--bad);color:#fff}
+  main{padding:14px 20px 40px;display:grid;gap:14px;max-width:1400px;margin:0 auto}
+  .lab{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;display:flex;flex-wrap:wrap;gap:12px;align-items:center}
+  .lab h2{margin:0 6px 0 0;font-size:12px;text-transform:uppercase;letter-spacing:.8px;color:var(--mute)}
+  .msg{flex-basis:100%;font-size:12px;color:var(--mute);min-height:16px}
+  .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:10px}
+  .tile,.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 14px}
+  .tile .k{color:var(--mute);font-size:11px;text-transform:uppercase;letter-spacing:.6px}
+  .tile .v{font-size:21px;font-variant-numeric:tabular-nums;margin-top:2px}
+  .tile .v small{font-size:12px;color:var(--mute);margin-left:3px}
+  .grid2{display:grid;grid-template-columns:2.2fr 1fr;gap:14px}
+  .grid3{display:grid;grid-template-columns:1.3fr 1fr;gap:14px}
+  @media (max-width:900px){.grid2,.grid3{grid-template-columns:1fr}}
+  .card h2{margin:0 0 8px;font-size:12px;color:var(--mute);font-weight:600;text-transform:uppercase;letter-spacing:.7px;display:flex;gap:10px;align-items:center}
+  .card h2 .sp{flex:1}
+  .card h2 label{font-weight:400;text-transform:none;letter-spacing:0;cursor:pointer}
+  canvas{width:100%;height:290px;display:block}
+  .legend{display:flex;gap:16px;font-size:12px;color:var(--mute);margin-top:6px;flex-wrap:wrap}
+  .dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px;vertical-align:-1px}
+  table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+  th,td{text-align:right;padding:6px 8px;border-bottom:1px solid var(--line)}
+  th:first-child,td:first-child{text-align:left} th{color:var(--mute);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.5px}
+  .cmp td.f{color:var(--fifo)} .cmp td.o{color:var(--other)}
+  .big{font-size:26px;font-weight:600}
+  .pt-row{margin:10px 0}
+  .pt-row .t{display:flex;justify-content:space-between;font-size:12px;color:var(--mute)}
+  .pt-bar{height:14px;background:var(--panel2);border:1px solid var(--line);border-radius:4px;overflow:hidden;margin-top:3px}
+  .pt-bar>i{display:block;height:100%}
+  .note{color:var(--mute);font-size:12px}
+  .procbar{display:inline-block;height:6px;border-radius:3px;background:var(--acc);vertical-align:middle;margin-left:6px}
+  .bar{height:8px;background:var(--line);border-radius:4px;overflow:hidden;margin-top:6px}
+  .bar>i{display:block;height:100%;background:var(--acc);width:0}
+  pre{margin:8px 0 0;color:var(--mute);font-size:12px;white-space:pre-wrap;max-height:90px;overflow:auto}
+</style>
+</head>
+<body>
+<header>
+  <h1>qnx-pulse<span>QNX 8.0 real-time analyzer · message-passing latency</span></h1>
+  <span id="st" class="pill">connecting…</span>
+  <span id="pol" class="pill">policy —</span>
+  <span class="sp"></span>
+  <button id="up">Start QNX + deploy</button>
+  <button id="down">Stop</button>
+</header>
+<main>
+  <section class="lab">
+    <h2>Kernel Live Experiments</h2>
+    <span>
+      <button class="seg fifo" id="b-fifo" title="pthread_setschedparam(SCHED_FIFO, prio 20)">SCHED_FIFO (RT)</button><button class="seg other" id="b-other" title="pthread_setschedparam(SCHED_OTHER, prio 10)">SCHED_OTHER (Normal)</button>
+    </span>
+    <button id="b-stress" class="danger" title="4 CPU-hog threads + IPC burst for 5 s">CPU + IPC Stress (5s)</button>
+    <button id="b-prio" title="3 threads (prio 10/15/25) with and without priority inheritance">Priority Inheritance Test</button>
+    <button id="b-export">Export JSON Report</button>
+    <div class="msg" id="msg">Tip: run the stress in SCHED_FIFO, then again in SCHED_OTHER, and compare the two colours.</div>
+  </section>
+
+  <section class="tiles" id="tiles"></section>
+
+  <section class="grid2">
+    <div class="card">
+      <h2>Round-trip time per MsgSend (µs) <span class="sp"></span><label><input type="checkbox" id="logy" checked> log scale</label></h2>
+      <canvas id="line"></canvas>
+      <div class="legend">
+        <span><i class="dot" style="background:var(--fifo)"></i>SCHED_FIFO (RT, prio 20)</span>
+        <span><i class="dot" style="background:var(--other)"></i>SCHED_OTHER (prio 10)</span>
+        <span><i class="dot" style="background:var(--bad)"></i>OTHER sample &gt; 1 ms</span>
+        <span><i class="dot" style="background:var(--stress);border:1px solid var(--bad)"></i>stress window</span>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Determinism by policy</h2>
+      <table class="cmp" id="cmp"></table>
+      <div class="note" style="margin-top:10px" id="cmpnote">Switch policy and run the stress to fill both rows.</div>
+      <h2 style="margin-top:16px">Distribution</h2>
+      <canvas id="hist" style="height:150px"></canvas>
+    </div>
+  </section>
+
+  <section class="grid3">
+    <div class="card">
+      <h2>Priority inheritance (measured with ClockCycles)</h2>
+      <div id="pt"><div class="note">Press “Priority Inheritance Test”. Three SCHED_FIFO threads are pinned to one CPU:
+        high (25) sends to a low-priority (10) server while a medium (15) thread hogs the CPU.</div></div>
+    </div>
+    <div class="card">
+      <h2>QNX system</h2><div id="sys"></div>
+      <pre id="job"></pre>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Active QNX processes <span class="sp"></span><span class="note" id="procnote"></span></h2>
+    <table id="procs"><thead><tr><th>PID</th><th>Name</th><th>Threads</th><th>Max prio</th><th>CPU time</th></tr></thead><tbody></tbody></table>
+  </section>
+</main>
+<script>
+const $=s=>document.querySelector(s), esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const MAXPTS=1500;
+let hist=[], lastTotal=null, last=null, stressing=false;
+const css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const us=v=>(v/1000).toFixed(2);
+
+/* ---------- data ingestion ---------- */
+function onData(d){
+  last=d; const r=d.rtt, pol=r.recent_policy;
+  stressing=d.channel.stress_active;
+  if(lastTotal===null||r.samples_total<lastTotal){hist=[];lastTotal=r.samples_total-r.recent_us.length;}
+  const n=Math.min(r.samples_total-lastTotal,r.recent_us.length), k=r.recent_us.length-n;
+  for(let i=k;i<r.recent_us.length;i++) hist.push({v:r.recent_us[i],f:pol[i]==="F",s:stressing});
+  lastTotal=r.samples_total; if(hist.length>MAXPTS) hist=hist.slice(-MAXPTS);
+  render(d);
+}
+function pctl(a,p){if(!a.length)return 0;const s=[...a].sort((x,y)=>x-y);return s[Math.min(s.length-1,Math.ceil(p/100*s.length)-1)];}
+function statsOf(f){const a=hist.filter(h=>h.f===f).map(h=>h.v);return{n:a.length,p50:pctl(a,50),p99:pctl(a,99),max:a.length?Math.max(...a):0};}
+
+/* ---------- rendering ---------- */
+function render(d){
+  const r=d.rtt;
+  const items=[["last",us(r.last_ns)],["p50",us(r.p50_ns)],["p99",us(r.p99_ns)],["p99.9",us(r.p999_ns)],
+               ["max",us(r.window_max_ns)],["jitter",us(r.jitter_ns)],["std-dev",us(r.stddev_ns)]];
+  $("#tiles").innerHTML=items.map(([k,v])=>`<div class="tile"><div class="k">${k}</div><div class="v">${v}<small>µs</small></div></div>`).join("")+
+    `<div class="tile"><div class="k">samples</div><div class="v">${r.samples_total}</div></div>`;
+  const fifo=d.policy==="SCHED_FIFO", p=$("#pol");
+  p.textContent=`${d.policy} · prio ${d.priority}`; p.className="pill "+(fifo?"fifo":"other");
+  $("#b-fifo").classList.toggle("on",fifo); $("#b-other").classList.toggle("on",!fifo);
+  pill(d.channel.stress_active?"STRESS running":d.channel.burst_active?"BURST running":"agent live", d.channel.stress_active?"bad":"ok");
+  $("#b-stress").disabled=d.channel.stress_active;
+
+  const s=d.system, used=s.mem_total_bytes-s.mem_free_bytes, pc=s.mem_total_bytes?used/s.mem_total_bytes*100:0, mb=b=>(b/1048576).toFixed(0);
+  $("#sys").innerHTML=`<div>processes <b>${s.processes}</b> · threads <b>${s.threads}</b> · cpus <b>${s.cpus}</b></div>
+    <div style="margin-top:8px">memory ${mb(used)} / ${mb(s.mem_total_bytes)} MiB (${pc.toFixed(0)}%)</div><div class="bar"><i style="width:${pc}%"></i></div>
+    <div class="note" style="margin-top:8px">agent ${esc(d.version)} (uid ${d.uid}) · chid ${d.channel.chid} · probe ${d.channel.interval_ms} ms ·
+    payload ${d.channel.payload_bytes} B · ${(d.channel.cycles_per_sec/1e9).toFixed(2)} GHz TSC · uptime ${s.uptime_s.toFixed(0)} s</div>`;
+
+  const maxcpu=Math.max(1,...d.top_processes.map(x=>x.cpu_ms));
+  $("#procs tbody").innerHTML=d.top_processes.map(x=>`<tr><td>${x.pid}</td><td>${esc(x.name)}</td><td>${x.threads}</td><td>${x.priority}</td>
+    <td>${x.cpu_ms.toFixed(0)} ms<span class="procbar" style="width:${Math.max(2,x.cpu_ms/maxcpu*80)}px"></span></td></tr>`).join("");
+  $("#procnote").textContent=`top ${d.top_processes.length} by CPU time of ${s.processes} processes`+(d.uid===0?"":" (unprivileged agent: limited view)");
+
+  const F=statsOf(true),O=statsOf(false), row=(n,c,x)=>`<tr><td class="${c}">${n}</td><td>${x.n}</td><td>${x.n?x.p50.toFixed(1):"–"}</td><td>${x.n?x.p99.toFixed(1):"–"}</td><td>${x.n?x.max.toFixed(1):"–"}</td><td>${x.n&&x.p50?(x.p99/x.p50).toFixed(1)+"×":"–"}</td></tr>`;
+  $("#cmp").innerHTML=`<tr><th>Policy</th><th>n</th><th>p50 µs</th><th>p99 µs</th><th>max µs</th><th>p99/p50</th></tr>`+row("SCHED_FIFO","f",F)+row("SCHED_OTHER","o",O);
+  $("#cmpnote").textContent=(F.n&&O.n&&F.p99>0)?`SCHED_OTHER p99 is ${(O.p99/F.p99).toFixed(1)}× the SCHED_FIFO p99 over the last ${hist.length} samples.`:"Switch policy and run the stress to fill both rows.";
+  if(d.priority_test) renderPT(d.priority_test);
+  drawLine(); drawHist();
+}
+function renderPT(t){
+  const lo=Math.log10(100), hi=Math.log10(100000), w=v=>Math.max(2,(Math.log10(Math.max(v,1))-lo)/(hi-lo)*100);
+  $("#pt").innerHTML=`<div class="note">threads: low ${t.threads.low} · medium ${t.threads.medium} · high ${t.threads.high} · pinned to one CPU: ${t.pinned_to_one_cpu} · ${t.messages_per_trial} msgs/trial · log scale, 100 µs → 100 ms</div>`+
+  t.trials.map((x,i)=>{const c=x.inheritance?"var(--fifo)":"var(--bad)";return `<div class="pt-row">
+    <div class="t"><span>${esc(x.name)}</span><span>server ran at prio <b>${x.server_prio_seen}</b></span></div>
+    <div class="pt-bar"><i style="width:${w(x.max_us)}%;background:${c}"></i></div>
+    <div class="t"><span>min ${x.min_us.toFixed(0)} µs · mean ${x.mean_us.toFixed(0)} µs</span><span><b style="color:${c}">max ${x.max_us>=1000?(x.max_us/1000).toFixed(2)+" ms":x.max_us.toFixed(0)+" µs"}</b></span></div></div>`}).join("")+
+  `<div class="big" style="color:${t.inversion_avoided?"var(--fifo)":"var(--other)"}">${t.inversion_avoided?"Inversion avoided":"Inconclusive"} · ×${t.slowdown_without_inheritance} without inheritance</div><div class="note">${esc(t.verdict)}</div>`;
+}
+
+/* ---------- charts ---------- */
+function setup(c){const dpr=devicePixelRatio||1,w=c.clientWidth,h=c.clientHeight;
+  if(c.width!==Math.round(w*dpr)){c.width=Math.round(w*dpr);c.height=Math.round(h*dpr);}
+  const x=c.getContext("2d");x.setTransform(dpr,0,0,dpr,0,0);x.clearRect(0,0,w,h);return[x,w,h];}
+function drawLine(){
+  const [x,w,h]=setup($("#line")); if(hist.length<2) return;
+  const log=$("#logy").checked, L=50,B=20,T=8,R=8, pw=w-L-R, ph=h-T-B;
+  const vals=hist.map(p=>Math.max(p.v,0.5)), mx=Math.max(...vals)*1.15, mn=log?Math.min(...vals)*0.8:0;
+  const Y=v=>{v=Math.max(v,0.5);return T+ph-(log?(Math.log10(v)-Math.log10(mn))/(Math.log10(mx)-Math.log10(mn)):(v-mn)/(mx-mn))*ph;};
+  const X=i=>L+i/(MAXPTS-1)*pw, off=MAXPTS-hist.length;
+  x.font="11px system-ui";
+  // stress windows
+  x.fillStyle=css("--stress"); let a=-1;
+  hist.forEach((p,i)=>{if(p.s&&a<0)a=i; if((!p.s||i===hist.length-1)&&a>=0){x.fillRect(X(a+off),T,X(i+off)-X(a+off),ph);a=-1;}});
+  // grid
+  x.strokeStyle=css("--line");x.fillStyle=css("--mute");x.lineWidth=1;
+  const ticks=log?[1,10,100,1000,10000,100000].filter(t=>t>=mn&&t<=mx):[0,1,2,3,4].map(i=>mx*i/4);
+  ticks.forEach(v=>{const y=Y(v);x.beginPath();x.moveTo(L,y);x.lineTo(w-R,y);x.stroke();x.fillText(v>=1000?(v/1000)+"ms":Math.round(v)+"µs",4,y+4);});
+  // segments + points coloured by policy
+  for(let i=1;i<hist.length;i++){const p=hist[i];
+    const col=p.f?css("--fifo"):(p.v>1000?css("--bad"):css("--other"));
+    x.strokeStyle=col;x.lineWidth=1.2;x.globalAlpha=.55;x.beginPath();x.moveTo(X(i-1+off),Y(hist[i-1].v));x.lineTo(X(i+off),Y(p.v));x.stroke();
+    x.globalAlpha=1;x.fillStyle=col;x.fillRect(X(i+off)-1,Y(p.v)-1,2.4,2.4);}
+}
+function drawHist(){
+  const [x,w,h]=setup($("#hist")); if(hist.length<5) return;
+  const N=28, vals=hist.map(p=>Math.log10(Math.max(p.v,0.5))), lo=Math.min(...vals), hi=Math.max(...vals), sp=(hi-lo)||1;
+  const bf=new Array(N).fill(0), bo=new Array(N).fill(0);
+  hist.forEach((p,i)=>{const b=Math.min(N-1,Math.floor((vals[i]-lo)/sp*N));(p.f?bf:bo)[b]++;});
+  const top=Math.max(...bf,...bo), bw=(w-8)/N, B=18;
+  bf.forEach((c,i)=>{const bh=Math.log1p(c)/Math.log1p(top)*(h-B-6);x.fillStyle=css("--fifo");x.fillRect(4+i*bw,h-B-bh,bw/2-.5,bh);});
+  bo.forEach((c,i)=>{const bh=Math.log1p(c)/Math.log1p(top)*(h-B-6);x.fillStyle=css("--other");x.fillRect(4+i*bw+bw/2,h-B-bh,bw/2-.5,bh);});
+  x.fillStyle=css("--mute");x.font="11px system-ui";x.fillText(Math.pow(10,lo).toFixed(0)+" µs",4,h-4);
+  x.textAlign="right";x.fillText(Math.pow(10,hi).toFixed(0)+" µs (log/log)",w-4,h-4);x.textAlign="left";
+}
+
+/* ---------- actions ---------- */
+function pill(t,c){const e=$("#st");e.textContent=t;e.className="pill "+(c||"");}
+function msg(t){$("#msg").textContent=t;}
+async function post(url,body){
+  const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body||{})});
+  const j=await r.json(); if(!r.ok||j.error) throw new Error(j.error||r.statusText); return j;
+}
+async function setPolicy(p){
+  try{const j=await post("/api/policy",{policy:p});msg(`Policy → ${j.policy} (priority ${j.priority}) via pthread_setschedparam()`);}
+  catch(e){msg("Policy change failed: "+e.message);}
+}
+$("#b-fifo").onclick=()=>setPolicy("fifo");
+$("#b-other").onclick=()=>setPolicy("other");
+$("#b-stress").onclick=async()=>{
+  try{const j=await post("/api/stress");
+    msg(j.stress==="started"?`STRESS started: ${j.workers} CPU hogs + IPC burst (${j.ipc_payload_bytes} B) for ${j.ms/1000} s under ${last?last.policy:"?"}`:"A stress run is already active");}
+  catch(e){msg("Stress failed: "+e.message);}
+};
+$("#b-prio").onclick=async()=>{
+  const b=$("#b-prio");b.disabled=true;b.textContent="Running (~1 s)…";
+  try{const j=await post("/api/priority-test");renderPT(j.priority_test);msg("Priority inheritance test complete.");}
+  catch(e){msg("Priority test failed: "+e.message);}
+  b.disabled=false;b.textContent="Priority Inheritance Test";
+};
+$("#b-export").onclick=async()=>{
+  try{const rep=await (await fetch("/api/report")).json(); if(rep.error) throw new Error(rep.error);
+    const F=statsOf(true),O=statsOf(false);
+    rep.client_analysis={policy_comparison:{SCHED_FIFO:F,SCHED_OTHER:O},samples_analyzed:hist.length,
+      samples:hist.map(p=>({us:p.v,policy:p.f?"SCHED_FIFO":"SCHED_OTHER",stress:p.s}))};
+    const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify(rep,null,2)],{type:"application/json"}));
+    a.download="qnx-pulse-report-"+new Date().toISOString().replace(/[:.]/g,"-")+".json";a.click();msg("Report exported.");}
+  catch(e){msg("Export failed: "+e.message);}
+};
+$("#up").onclick=()=>fetch("/api/up",{method:"POST"});
+$("#down").onclick=()=>fetch("/api/down",{method:"POST"});
+$("#logy").onchange=drawLine;
+
+const es=new EventSource("/api/stream");
+es.onmessage=e=>onData(JSON.parse(e.data));
+es.addEventListener("agent_down",()=>pill("agent offline","bad"));
+es.onerror=()=>pill("dashboard disconnected","bad");
+async function poll(){
+  try{const s=await (await fetch("/api/status")).json();
+    $("#job").textContent=(s.job.log||[]).join("\n"); $("#up").disabled=s.job.state==="running";
+    if(!s.agent) pill(s.qemu?"QNX up, agent not running":"QNX stopped","bad");
+  }catch(e){} setTimeout(poll,2500);}
+poll();
+addEventListener("resize",()=>{drawLine();drawHist();});
+</script>
+</body>
+</html>
