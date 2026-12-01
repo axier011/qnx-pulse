@@ -369,18 +369,20 @@ static void *pt_high(void *arg)             /* HIGH priority client, measures RT
 static void pt_run(pt_trial_t *t)
 {
     pthread_t ts, tm, th;
+    int have_ts, have_tm = 0, have_th;
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     t->runmask = 1u << ((ncpu > 1 ? ncpu : 1) - 1);        /* pin everything to one CPU */
     t->chid = ChannelCreate(t->fixed ? _NTO_CHF_FIXED_PRIORITY : 0);
     if (t->chid == -1) return;
-    pthread_create(&ts, NULL, pt_server, t);
-    if (t->with_medium) pthread_create(&tm, NULL, pt_medium, t);
-    pthread_create(&th, NULL, pt_high, t);
-    pthread_join(th, NULL);
-    t->stop = 1;
-    ChannelDestroy(t->chid);                               /* unblocks the server */
-    pthread_join(ts, NULL);
-    if (t->with_medium) pthread_join(tm, NULL);
+    have_ts = pthread_create(&ts, NULL, pt_server, t) == 0;
+    if (t->with_medium) have_tm = pthread_create(&tm, NULL, pt_medium, t) == 0;
+    have_th = pthread_create(&th, NULL, pt_high, t) == 0;
+    /* every thread that was created is joined below: none outlives the test */
+    if (have_th) pthread_join(th, NULL);                   /* client finished its messages   */
+    t->stop = 1;                                           /* medium hog leaves its loop     */
+    ChannelDestroy(t->chid);                               /* MsgReceive() fails -> server exits */
+    if (have_ts) pthread_join(ts, NULL);
+    if (have_tm) pthread_join(tm, NULL);
 }
 
 static void pt_stats(const pt_trial_t *t, double *mn, double *mean, double *mx)

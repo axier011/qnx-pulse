@@ -187,7 +187,9 @@ Goal: show that a real-time priority protects IPC latency when the machine is sa
    (CLI: `policy other`, `stress`.) The stress starts 4 `SCHED_OTHER` CPU-bound threads on the 4 vCPUs and runs an IPC
    burst (1 KiB payload, back-to-back `MsgSend`) at the same time.
 2. Wait 6 s, click **SCHED_FIFO (RT)**, then **CPU + IPC Stress (5s)** again.
-3. Read the **Determinism by policy** card (or use **Export JSON Report**).
+3. Read the **Determinism by policy** card (or use **Export JSON Report**). Both rows stay visible until you press **Reset Stats**;
+   the headline numbers are the **Tail ratio (p99 OTHER / p99 FIFO)** and the **Max latency** ratio, because under `SCHED_OTHER` the
+   median itself is inflated, which makes p99/p50 misleading.
 
 What happens: with `SCHED_OTHER` the prober and server have the same priority (10) as the four hogs, so every wake-up can
 wait for a time slice (milliseconds). With `SCHED_FIFO` priority 20 they preempt the hogs immediately. Example from our run:

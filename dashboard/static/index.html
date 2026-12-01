@@ -37,8 +37,13 @@
   .tile .k{color:var(--mute);font-size:11px;text-transform:uppercase;letter-spacing:.6px}
   .tile .v{font-size:21px;font-variant-numeric:tabular-nums;margin-top:2px}
   .tile .v small{font-size:12px;color:var(--mute);margin-left:3px}
-  .grid2{display:grid;grid-template-columns:2.2fr 1fr;gap:14px}
-  .grid3{display:grid;grid-template-columns:1.3fr 1fr;gap:14px}
+  .grid2{display:grid;grid-template-columns:minmax(0,2.2fr) minmax(0,1fr);gap:14px}
+  .grid3{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:14px}
+  #procs th:nth-child(2),#procs td:nth-child(2){text-align:left}
+  .ratio{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
+  .ratio .box{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+  .ratio .box .k{color:var(--mute);font-size:11px;text-transform:uppercase;letter-spacing:.5px}
+  .ratio .box .v{font-size:24px;font-weight:600;color:var(--other);font-variant-numeric:tabular-nums}
   @media (max-width:900px){.grid2,.grid3{grid-template-columns:1fr}}
   .card h2{margin:0 0 8px;font-size:12px;color:var(--mute);font-weight:600;text-transform:uppercase;letter-spacing:.7px;display:flex;gap:10px;align-items:center}
   .card h2 .sp{flex:1}
@@ -67,6 +72,7 @@
   <h1>qnx-pulse<span>QNX 8.0 real-time analyzer · message-passing latency</span></h1>
   <span id="st" class="pill">connecting…</span>
   <span id="pol" class="pill">policy —</span>
+  <span id="uid" class="pill">uid —</span>
   <span class="sp"></span>
   <button id="up">Start QNX + deploy</button>
   <button id="down">Stop</button>
@@ -80,6 +86,7 @@
     <button id="b-stress" class="danger" title="4 CPU-hog threads + IPC burst for 5 s">CPU + IPC Stress (5s)</button>
     <button id="b-prio" title="3 threads (prio 10/15/25) with and without priority inheritance">Priority Inheritance Test</button>
     <button id="b-export">Export JSON Report</button>
+    <button id="b-reset" title="Clear the per-policy statistics and the chart">Reset Stats</button>
     <div class="msg" id="msg">Tip: run the stress in SCHED_FIFO, then again in SCHED_OTHER, and compare the two colours.</div>
   </section>
 
@@ -87,7 +94,7 @@
 
   <section class="grid2">
     <div class="card">
-      <h2>Round-trip time per MsgSend (µs) <span class="sp"></span><label><input type="checkbox" id="logy" checked> log scale</label></h2>
+      <h2>Round-trip time per MsgSend (<span style="text-transform:none">µs</span>) <span class="sp"></span><label><input type="checkbox" id="logy" checked> log scale</label></h2>
       <canvas id="line"></canvas>
       <div class="legend">
         <span><i class="dot" style="background:var(--fifo)"></i>SCHED_FIFO (RT, prio 20)</span>
@@ -99,7 +106,8 @@
     <div class="card">
       <h2>Determinism by policy</h2>
       <table class="cmp" id="cmp"></table>
-      <div class="note" style="margin-top:10px" id="cmpnote">Switch policy and run the stress to fill both rows.</div>
+      <div class="ratio" id="ratio"></div>
+      <div class="note" style="margin-top:10px" id="cmpnote"></div>
       <h2 style="margin-top:16px">Distribution</h2>
       <canvas id="hist" style="height:150px"></canvas>
     </div>
@@ -124,9 +132,14 @@
 </main>
 <script>
 const $=s=>document.querySelector(s), esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
-const MAXPTS=1500;
+const MAXPTS=6000, BUCKET=1000;
+let policyBuckets={fifo:newBucket(),other:newBucket()};
+function newBucket(){return{samples:[],n:0,max:0};}
+function addToBucket(f,v){const b=f?policyBuckets.fifo:policyBuckets.other;
+  b.samples.push(v);if(b.samples.length>BUCKET)b.samples.shift();b.n++;if(v>b.max)b.max=v;}
 let hist=[], lastTotal=null, last=null, stressing=false;
 const css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const U='<span style="text-transform:none">µs</span>';
 const us=v=>(v/1000).toFixed(2);
 
 /* ---------- data ingestion ---------- */
@@ -135,12 +148,12 @@ function onData(d){
   stressing=d.channel.stress_active;
   if(lastTotal===null||r.samples_total<lastTotal){hist=[];lastTotal=r.samples_total-r.recent_us.length;}
   const n=Math.min(r.samples_total-lastTotal,r.recent_us.length), k=r.recent_us.length-n;
-  for(let i=k;i<r.recent_us.length;i++) hist.push({v:r.recent_us[i],f:pol[i]==="F",s:stressing});
+  for(let i=k;i<r.recent_us.length;i++){const f=pol[i]==="F";hist.push({v:r.recent_us[i],f:f,s:stressing});addToBucket(f,r.recent_us[i]);}
   lastTotal=r.samples_total; if(hist.length>MAXPTS) hist=hist.slice(-MAXPTS);
   render(d);
 }
 function pctl(a,p){if(!a.length)return 0;const s=[...a].sort((x,y)=>x-y);return s[Math.min(s.length-1,Math.ceil(p/100*s.length)-1)];}
-function statsOf(f){const a=hist.filter(h=>h.f===f).map(h=>h.v);return{n:a.length,p50:pctl(a,50),p99:pctl(a,99),max:a.length?Math.max(...a):0};}
+function statsOf(f){const b=f?policyBuckets.fifo:policyBuckets.other,a=b.samples;return{n:b.n,window:a.length,p50:pctl(a,50),p99:pctl(a,99),max:b.max};}
 
 /* ---------- rendering ---------- */
 function render(d){
@@ -149,6 +162,7 @@ function render(d){
                ["max",us(r.window_max_ns)],["jitter",us(r.jitter_ns)],["std-dev",us(r.stddev_ns)]];
   $("#tiles").innerHTML=items.map(([k,v])=>`<div class="tile"><div class="k">${k}</div><div class="v">${v}<small>µs</small></div></div>`).join("")+
     `<div class="tile"><div class="k">samples</div><div class="v">${r.samples_total}</div></div>`;
+  const u=$("#uid");u.textContent="uid "+d.uid+(d.uid===0?" (root)":"");u.className="pill "+(d.uid===0?"ok":"");
   const fifo=d.policy==="SCHED_FIFO", p=$("#pol");
   p.textContent=`${d.policy} · prio ${d.priority}`; p.className="pill "+(fifo?"fifo":"other");
   $("#b-fifo").classList.toggle("on",fifo); $("#b-other").classList.toggle("on",!fifo);
@@ -166,9 +180,13 @@ function render(d){
     <td>${x.cpu_ms.toFixed(0)} ms<span class="procbar" style="width:${Math.max(2,x.cpu_ms/maxcpu*80)}px"></span></td></tr>`).join("");
   $("#procnote").textContent=`top ${d.top_processes.length} by CPU time of ${s.processes} processes`+(d.uid===0?"":" (unprivileged agent: limited view)");
 
-  const F=statsOf(true),O=statsOf(false), row=(n,c,x)=>`<tr><td class="${c}">${n}</td><td>${x.n}</td><td>${x.n?x.p50.toFixed(1):"–"}</td><td>${x.n?x.p99.toFixed(1):"–"}</td><td>${x.n?x.max.toFixed(1):"–"}</td><td>${x.n&&x.p50?(x.p99/x.p50).toFixed(1)+"×":"–"}</td></tr>`;
-  $("#cmp").innerHTML=`<tr><th>Policy</th><th>n</th><th>p50 µs</th><th>p99 µs</th><th>max µs</th><th>p99/p50</th></tr>`+row("SCHED_FIFO","f",F)+row("SCHED_OTHER","o",O);
-  $("#cmpnote").textContent=(F.n&&O.n&&F.p99>0)?`SCHED_OTHER p99 is ${(O.p99/F.p99).toFixed(1)}× the SCHED_FIFO p99 over the last ${hist.length} samples.`:"Switch policy and run the stress to fill both rows.";
+  const F=statsOf(true),O=statsOf(false), row=(n,c,x)=>`<tr><td class="${c}">${n}</td><td>${x.n}</td><td>${x.n?x.p50.toFixed(1):"–"}</td><td>${x.n?x.p99.toFixed(1):"–"}</td><td>${x.n?x.max.toFixed(1):"–"}</td></tr>`;
+  $("#cmp").innerHTML=`<tr><th>Policy</th><th>n</th><th>p50 ${U}</th><th>p99 ${U}</th><th>max ${U}</th></tr>`+row("SCHED_FIFO","f",F)+row("SCHED_OTHER","o",O);
+  const both=F.n&&O.n&&F.p99>0&&F.max>0, tail=both?O.p99/F.p99:0, mx=both?O.max/F.max:0;
+  $("#ratio").innerHTML=`<div class="box"><div class="k">Tail ratio (p99 OTHER / p99 FIFO)</div><div class="v">${both?tail.toFixed(1)+"×":"–"}</div></div>
+    <div class="box"><div class="k">Max latency (OTHER / FIFO)</div><div class="v">${both?mx.toFixed(1)+"×":"–"}</div></div>`;
+  $("#cmpnote").textContent=both?`Max latency: FIFO ${F.max.toFixed(0)} µs vs OTHER ${O.max.toFixed(0)} µs. Stats persist (last ${BUCKET} samples per policy, max since reset) until Reset Stats.`
+    :"Run the stress under SCHED_OTHER and under SCHED_FIFO to fill both rows (they are kept until Reset Stats).";
   if(d.priority_test) renderPT(d.priority_test);
   drawLine(); drawHist();
 }
@@ -191,7 +209,7 @@ function drawLine(){
   const log=$("#logy").checked, L=50,B=20,T=8,R=8, pw=w-L-R, ph=h-T-B;
   const vals=hist.map(p=>Math.max(p.v,0.5)), mx=Math.max(...vals)*1.15, mn=log?Math.min(...vals)*0.8:0;
   const Y=v=>{v=Math.max(v,0.5);return T+ph-(log?(Math.log10(v)-Math.log10(mn))/(Math.log10(mx)-Math.log10(mn)):(v-mn)/(mx-mn))*ph;};
-  const X=i=>L+i/(MAXPTS-1)*pw, off=MAXPTS-hist.length;
+  const X=i=>L+i/Math.max(1,hist.length-1)*pw, off=0;
   x.font="11px system-ui";
   // stress windows
   x.fillStyle=css("--stress"); let a=-1;
@@ -220,7 +238,8 @@ function drawHist(){
 
 /* ---------- actions ---------- */
 function pill(t,c){const e=$("#st");e.textContent=t;e.className="pill "+(c||"");}
-function msg(t){$("#msg").textContent=t;}
+let msgTok=0;
+function msg(t){$("#msg").textContent=t;return ++msgTok;}
 async function post(url,body){
   const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body||{})});
   const j=await r.json(); if(!r.ok||j.error) throw new Error(j.error||r.statusText); return j;
@@ -233,7 +252,8 @@ $("#b-fifo").onclick=()=>setPolicy("fifo");
 $("#b-other").onclick=()=>setPolicy("other");
 $("#b-stress").onclick=async()=>{
   try{const j=await post("/api/stress");
-    msg(j.stress==="started"?`STRESS started: ${j.workers} CPU hogs + IPC burst (${j.ipc_payload_bytes} B) for ${j.ms/1000} s under ${last?last.policy:"?"}`:"A stress run is already active");}
+    const tok=msg(j.stress==="started"?`STRESS started: ${j.workers} CPU hogs + IPC burst (${j.ipc_payload_bytes} B) for ${j.ms/1000} s under ${last?last.policy:"?"}`:"A stress run is already active");
+    if(j.stress==="started") setTimeout(()=>{if(tok===msgTok)msg("Stress run finished.");},5500);}
   catch(e){msg("Stress failed: "+e.message);}
 };
 $("#b-prio").onclick=async()=>{
@@ -253,6 +273,7 @@ $("#b-export").onclick=async()=>{
 };
 $("#up").onclick=()=>fetch("/api/up",{method:"POST"});
 $("#down").onclick=()=>fetch("/api/down",{method:"POST"});
+$("#b-reset").onclick=()=>{policyBuckets={fifo:newBucket(),other:newBucket()};hist=[];msg("Statistics reset.");if(last)render(last);};
 $("#logy").onchange=drawLine;
 
 const es=new EventSource("/api/stream");

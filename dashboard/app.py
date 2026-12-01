@@ -5,7 +5,7 @@ Open: http://127.0.0.1:8765
 
 Endpoints
   GET  /              single-page UI (static/index.html, no external assets)
-  GET  /api/status    {qemu, agent, job}
+  GET  /api/status    {qemu, agent{version,samples,uid,policy}, job}
   GET  /api/stats     one JSON sample straight from the QNX agent
   GET  /api/stream    Server-Sent Events, one agent sample per event
   POST /api/policy    {"policy": "fifo"|"other"}  hot-switch the measuring threads' scheduling policy
@@ -85,7 +85,8 @@ def create_app() -> Flask:
         agent = None
         try:
             d = core.query_stats(2)
-            agent = {"version": d["version"], "samples": d["rtt"]["samples_total"]}
+            agent = {"version": d["version"], "samples": d["rtt"]["samples_total"],
+                     "uid": d.get("uid"), "policy": d.get("policy")}
         except Exception:               # noqa: BLE001
             pass
         return jsonify(qemu=bool(core.qemu_pid()), agent=agent, job=_job)
@@ -144,8 +145,10 @@ def create_app() -> Flask:
             d = core.query_stats()
         except OSError as e:
             return jsonify(error=str(e)), 503
+        # the priority-test result lives only at the top level (not duplicated inside "agent")
+        priority_test = d.pop("priority_test", None)
         body = {"generated_by": "qnx-pulse", "generated_at_epoch": time.time(),
-                "agent": d, "priority_test": d.get("priority_test")}
+                "agent": d, "priority_test": priority_test}
         return Response(json.dumps(body, indent=2), mimetype="application/json",
                         headers={"Content-Disposition": "attachment; filename=qnx-pulse-report.json"})
 
