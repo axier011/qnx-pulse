@@ -5,6 +5,12 @@
 *poke the kernel live*: flip the scheduling policy, saturate the CPU, and run a priority-inheritance experiment
 while watching the latency distribution react.
 
+## See it without a QNX license
+
+| WCRT certification: `[PASS] CERTIFIED DETERMINISTIC` | `SCHED_FIFO` vs `SCHED_OTHER` on the live dashboard | Native priority inheritance |
+|:---:|:---:|:---:|
+| ![WCRT certification report: PASS](docs/images/01_wcrt_certification_pass.png) | ![Dashboard comparing SCHED_FIFO and SCHED_OTHER latency under stress](docs/images/02_policy_comparison_dashboard.png) | ![Priority inheritance proof: 400.9 us with inheritance vs 39 603.7 us without](docs/images/03_priority_inheritance_proof.png) |
+
 ```
  Windows host                                     QEMU guest: QNX SDP 8.0 (x86_64)
  ┌──────────────────────────────┐   9090 → 9090   ┌─────────────────────────────────────┐
@@ -27,10 +33,18 @@ while watching the latency distribution react.
 | `/proc`, `devctl(DCMD_PROC_INFO / _TIDSTATUS / _MAPDEBUG_BASE)`, `/proc/vm/stats` | live process table and memory |
 | Syspage (`asinfo`) | total RAM |
 
+## Prerequisites
+
+* Windows 10/11 x86_64 host (the CLI drives the Windows QNX host tools in `host/win64/x86_64`).
+* A free **QNX Everywhere** non-commercial license: <https://www.qnx.com/products/everywhere/>.
+* **QNX SDP 8.0** plus the QEMU x86_64 image (`disk-qemu`), installed with QNX Software Center (default `C:\qnx800`, or set `QNX_BASE_DIR`).
+* **QEMU**: `winget install SoftwareFreedomConservancy.QEMU`.
+* **Python 3.10+**.
+
 ## Quick start
 
 ```bash
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 python cli/qnx_pulse.py doctor          # toolchain / image / QEMU check
 python cli/qnx_pulse.py up              # qcc build + boot QNX in QEMU + deploy (agent runs as root via sudo)
 python cli/qnx_pulse.py dashboard       # http://127.0.0.1:8765
@@ -90,6 +104,10 @@ Exit code `0` = `[PASS] CERTIFIED DETERMINISTIC`, `1` = `[FAIL]` (usable as a CI
 | `hardware` (physical board) | 1000 us | 250 us | 150 us |
 
 `--deadline-us`, `--max-wakeup-p99` and `--max-ipc-p99` override the profile.
+
+![WCRT certification report](docs/images/01_wcrt_certification_pass.png)
+
+![Priority inheritance proof](docs/images/03_priority_inheritance_proof.png)
 
 Measured on QNX 8.0 in QEMU (WHPX, 4 vCPUs, `SCHED_FIFO` prio 20, 5 s CPU+IPC stress):
 

@@ -18,7 +18,9 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import ntpath
 import os
+import posixpath
 import shutil
 import socket
 import subprocess
@@ -72,6 +74,29 @@ def qnx_env() -> dict:
     return env
 
 
+def _clean(*parts) -> str:
+    """Join + normalise a path without mixing separators (Windows style if the base is one)."""
+    base = str(parts[0])
+    mod = ntpath if ("\\" in base or base[1:2] == ":") else posixpath
+    return mod.normpath(mod.join(*[str(x) for x in parts]))
+
+
+TOOLCHAIN_HELP = ("QNX SDP 8.0 toolchain not found (looked in {path}). Install QNX SDP 8.0 via QNX Software Center "
+                  "(free non-commercial license: https://www.qnx.com/products/everywhere/) and set QNX_BASE_DIR.")
+
+
+def toolchain_error() -> "PulseError":
+    return PulseError(TOOLCHAIN_HELP.format(path=_clean(QNX_BASE)))
+
+
+def require_windows_host() -> None:
+    if sys.platform != "win32":
+        raise PulseError("this CLI host is configured for Windows x86_64 (QNX host tools in "
+                         f"'{_clean(QNX_BASE, 'host', 'win64', 'x86_64')}'); "
+                         f"detected platform '{sys.platform}'. Run it on Windows 10/11 x86_64, or adapt "
+                         "QNX_BASE_DIR and the host tools directory.")
+
+
 def qemu_exe() -> str:
     exe = QEMU_DIR / "qemu-system-x86_64.exe"
     if exe.exists():
@@ -83,6 +108,7 @@ def qemu_exe() -> str:
 
 
 def cmd_doctor(_a) -> int:
+    require_windows_host()
     ok = True
 
     def check(name, good, detail=""):
@@ -92,6 +118,8 @@ def cmd_doctor(_a) -> int:
 
     check("QNX SDP", (QNX_BASE / "qnxsdp-env.bat").exists(), str(QNX_BASE))
     check("qcc", shutil.which("qcc", path=qnx_env()["PATH"]) is not None)
+    if not (QNX_BASE / "qnxsdp-env.bat").exists():
+        print("  " + TOOLCHAIN_HELP.format(path=_clean(QNX_BASE)))
     check("QNX disk image", (IMAGE_DIR / "disk-qemu").exists(), str(IMAGE_DIR))
     try:
         check("QEMU", True, qemu_exe())
@@ -107,11 +135,14 @@ def cmd_doctor(_a) -> int:
 
 # ---- build -----------------------------------------------------------------
 def cmd_build(_a) -> int:
+    require_windows_host()
+    if not QNX_BASE.exists():
+        raise toolchain_error()
     BUILD.mkdir(exist_ok=True)
     env = qnx_env()
     qcc = shutil.which("qcc", path=env["PATH"])
     if not qcc:
-        raise PulseError(f"qcc not found under {QNX_BASE}; set QNX_BASE_DIR")
+        raise toolchain_error()
     cmd = [qcc, "-Vgcc_ntox86_64", "-O2", "-Wall", "-o", str(AGENT_BIN),
            str(AGENT_SRC), "-lm", "-lsocket"]
     log("building: " + " ".join(cmd))
@@ -151,6 +182,7 @@ def qemu_pid():
 
 
 def cmd_boot(a) -> int:
+    require_windows_host()
     STATE.mkdir(exist_ok=True)
     if qemu_pid():
         log(f"QEMU already running (pid {qemu_pid()})")
@@ -506,6 +538,9 @@ def cmd_dashboard(a) -> int:
     return 0
 
 
+AGENT_COMMANDS = {"stats", "watch", "policy", "stress", "priority-test", "burst", "wakeup-test", "audit"}
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="qnx_pulse", description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -570,6 +605,15 @@ def main(argv=None) -> int:
     except PulseError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
+    except (ConnectionError, TimeoutError, socket.timeout, OSError) as e:
+        if getattr(a, "cmd", "") in AGENT_COMMANDS:
+            print(f"error: cannot connect to qnx-pulse agent on 127.0.0.1:{AGENT_PORT} "
+                  "(is the QNX VM running? Run 'python cli/qnx_pulse.py up' first)", file=sys.stderr)
+        else:
+            print(f"error: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":

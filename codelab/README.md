@@ -5,7 +5,7 @@ native C micro-agent (`pulse_agent`) that measures the real round-trip time of Q
 `MsgSend()` / `MsgReply()` with `ClockCycles()`, watch the results live in a web dashboard, and run two kernel experiments:
 `SCHED_FIFO` vs `SCHED_OTHER` under CPU stress, and priority inheritance in message passing.
 
-**Time:** ~30 minutes (most of it is the one-off image download/unpack).
+**Time:** ~45–60 minutes (including QNX SDP 8.0 image setup).
 **You will learn:** how QNX channels and connections work, how to cross-compile with `qcc`,
 how to run the QNX quickstart image in QEMU with port forwarding, and how to read latency
 percentiles/jitter as a measure of determinism.
@@ -26,7 +26,7 @@ percentiles/jitter as a measure of determinism.
 |------|-------|
 | Windows 10/11 x64 | Hypervisor Platform (WHPX) is optional but makes QEMU much faster |
 | QNX Software Center + a QNX SDP 8.0 license | Free non-commercial license: <https://www.qnx.com/products/everywhere/> |
-| Python 3.9+ | `python --version` |
+| Python 3.10+ | `python --version` |
 | Git | for cloning this repo |
 
 ## 2. Install QNX SDP 8.0 and the QEMU image
@@ -60,7 +60,7 @@ qemu-system-x86_64 --version
 ## 4. Get the project
 
 ```bash
-git clone <your-fork-url> qnx-pulse
+git clone https://github.com/axier011/qnx-pulse.git
 cd qnx-pulse
 python -m pip install -r requirements.txt   # flask + paramiko
 python cli/qnx_pulse.py doctor              # every line should say [ok]
@@ -161,7 +161,7 @@ or everything at once: `python cli/qnx_pulse.py up`. Expected output of `deploy`
 Trimmed `stats` output:
 
 ```json
-{ "agent": "pulse_agent", "version": "0.2.0", "policy": "SCHED_FIFO", "priority": 20, "uid": 0,
+{ "agent": "pulse_agent", "version": "0.3.0", "policy": "SCHED_FIFO", "priority": 20, "uid": 0,
   "rtt": { "samples_total": 215, "p50_ns": 15041, "p99_ns": 130619, "recent_policy": "FFFF…" },
   "top_processes": [ { "pid": 32773, "name": "devb-eide", "threads": 16, "priority": 21, "cpu_ms": 23154.0 }, … ] }
 ```
