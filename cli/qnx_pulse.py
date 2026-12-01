@@ -10,7 +10,7 @@ Typical use (from the repo root):
     python cli/qnx_pulse.py down        # stop agent + QEMU
 
 Everything is configurable with flags or environment variables (see --help).
-Requires: Python 3.9+, `paramiko` (pip install -r requirements.txt).
+Requires: Python 3.10+, `paramiko` (pip install -r requirements.txt).
 License: MIT
 """
 from __future__ import annotations
@@ -234,8 +234,12 @@ def ssh_connect(timeout: float = 15):
     import paramiko
     c = paramiko.SSHClient()
     c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    c.connect(SSH_HOST, SSH_PORT, SSH_USER, SSH_PASS, timeout=timeout, banner_timeout=timeout,
-              auth_timeout=timeout, allow_agent=False, look_for_keys=False)
+    try:
+        c.connect(SSH_HOST, SSH_PORT, SSH_USER, SSH_PASS, timeout=timeout, banner_timeout=timeout,
+                  auth_timeout=timeout, allow_agent=False, look_for_keys=False)
+    except paramiko.ssh_exception.AuthenticationException:
+        raise PulseError(f"SSH authentication failed on {SSH_HOST}:{SSH_PORT} "
+                         "\u2014 check QNX_PULSE_USER and QNX_PULSE_PASSWORD") from None
     return c
 
 
@@ -354,7 +358,12 @@ def cmd_stress(_a) -> int:
 
 
 def cmd_priority(_a) -> int:
-    r = agent_cmd("PRIORITY_TEST", 60)["priority_test"]
+    resp = agent_cmd("PRIORITY_TEST", 60)
+    if "error" in resp:
+        raise PulseError(resp["error"])
+    r = resp.get("priority_test") or {}
+    if "error" in r or "trials" not in r:
+        raise PulseError(r.get("error", "priority test returned no result"))
     for t in r["trials"]:
         print(f"  {t['name']:<68} min {t['min_us']:8.1f}  mean {t['mean_us']:8.1f}  "
               f"max {t['max_us']:8.1f} us   server prio {t['server_prio_seen']}")

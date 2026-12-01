@@ -9,7 +9,7 @@ while watching the latency distribution react.
 
 | WCRT certification: `[PASS] CERTIFIED DETERMINISTIC` | `SCHED_FIFO` vs `SCHED_OTHER` on the live dashboard | Native priority inheritance |
 |:---:|:---:|:---:|
-| ![WCRT certification report: PASS](docs/images/01_wcrt_certification_pass.png) | ![Dashboard comparing SCHED_FIFO and SCHED_OTHER latency under stress](docs/images/02_policy_comparison_dashboard.png) | ![Priority inheritance proof: 400.9 us with inheritance vs 39 603.7 us without](docs/images/03_priority_inheritance_proof.png) |
+| ![WCRT certification report: PASS](docs/images/01_wcrt_certification_pass.png) | ![Dashboard comparing SCHED_FIFO and SCHED_OTHER latency under stress](docs/images/02_policy_comparison_dashboard.png) | ![Priority inheritance proof: max 341 us with inheritance vs 36.92 ms without, 108.2x](docs/images/03_priority_inheritance_proof.png) |
 
 ```
  Windows host                                     QEMU guest: QNX SDP 8.0 (x86_64)
@@ -35,10 +35,10 @@ while watching the latency distribution react.
 
 ## Prerequisites
 
-* Windows 10/11 x86_64 host (the CLI drives the Windows QNX host tools in `host/win64/x86_64`).
+* Windows 10/11 x86_64 host (the CLI drives the Windows QNX host tools in `host/win64/x86_64`). QNX SDP 8.0.4 supports Windows 10/11; SDP 8.0.5 requires Windows 11.
 * A free **QNX Everywhere** non-commercial license: <https://www.qnx.com/products/everywhere/>.
-* **QNX SDP 8.0** plus the QEMU x86_64 image (`disk-qemu`), installed with QNX Software Center (default `C:\qnx800`, or set `QNX_BASE_DIR`).
-* **QEMU**: `winget install SoftwareFreedomConservancy.QEMU`.
+* **QNX SDP 8.0** plus the package **QNX SDP 8.0 Quick Start Target Image for QEMU** (`com.qnx.qnx800.quickstart.qemu`, provides the x86_64 `disk-qemu` image), installed with QNX Software Center (default `C:\qnx800`, or set `QNX_BASE_DIR`).
+* **QEMU 10+** (recommended by QNX): `winget install SoftwareFreedomConservancy.QEMU`.
 * **Python 3.10+**.
 
 ## Quick start
@@ -107,7 +107,9 @@ Exit code `0` = `[PASS] CERTIFIED DETERMINISTIC`, `1` = `[FAIL]` (usable as a CI
 
 ![WCRT certification report](docs/images/01_wcrt_certification_pass.png)
 
-![Priority inheritance proof](docs/images/03_priority_inheritance_proof.png)
+![Priority inheritance proof: max 341 us with inheritance vs 36.92 ms without, 108.2x](docs/images/03_priority_inheritance_proof.png)
+
+*Dashboard capture of one `PRIORITY_TEST`: max 341 us with inheritance vs 36.92 ms without = **108.2x**. The 400.9 us / 39.6 ms / 98.8x and 368.2 us / 40.9 ms / 111.0x figures in the table below come from two other audit runs (215 and 1,000 FIFO IPC samples respectively); every run measures its own 20-message trials, so the ratio varies (~99-111x) while the shape does not.*
 
 Measured on QNX 8.0 in QEMU (WHPX, 4 vCPUs, `SCHED_FIFO` prio 20, 5 s CPU+IPC stress):
 

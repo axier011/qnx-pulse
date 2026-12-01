@@ -24,15 +24,16 @@ percentiles/jitter as a measure of determinism.
 
 | Item | Notes |
 |------|-------|
-| Windows 10/11 x64 | Hypervisor Platform (WHPX) is optional but makes QEMU much faster |
+| Windows 10/11 x64 | QNX SDP 8.0.4 supports Windows 10/11; SDP 8.0.5 requires Windows 11. The Windows Hypervisor Platform (WHPX) is optional but makes QEMU much faster |
 | QNX Software Center + a QNX SDP 8.0 license | Free non-commercial license: <https://www.qnx.com/products/everywhere/> |
 | Python 3.10+ | `python --version` |
+| QEMU 10+ | Recommended by QNX; `winget install SoftwareFreedomConservancy.QEMU` |
 | Git | for cloning this repo |
 
 ## 2. Install QNX SDP 8.0 and the QEMU image
 
 1. In **QNX Software Center** install *QNX Software Development Platform 8.0* to `C:\qnx800`.
-2. Also install the package **QNX SDP 8.0 QEMU quickstart image**. It lands in
+2. Also install the package **QNX SDP 8.0 Quick Start Target Image for QEMU** (`com.qnx.qnx800.quickstart.qemu`). It lands in
    `C:\qnx800\images\qemu\` as split archives (`qnx_sdp8.0_qemu_quickstart_*.tar.gz.0`, `.1`, `.2`) plus
    `unpack_qemu_image.sh`.
 3. Unpack it (Git Bash, from that folder):
@@ -106,10 +107,12 @@ document reports the policy the kernel says is active (`pthread_getschedparam`).
 `DCMD_PROC_INFO` (threads, CPU time), `DCMD_PROC_MAPDEBUG_BASE` (name) and `DCMD_PROC_TIDSTATUS` (thread priorities).
 Reading other users' processes requires root, which is why `deploy` starts the agent with `sudo` (use `--no-root` to opt out).
 
-Build manually if you like (the CLI does the same):
+Build manually if you like (the CLI does the same, and `python cli/qnx_pulse.py build` creates `build/` for you).
+`build/` is not versioned, so in a clean clone create it first:
 
 ```bash
 source /c/qnx800/qnxsdp-env.sh
+mkdir -p build
 qcc -Vgcc_ntox86_64 -O2 -Wall -o build/pulse_agent agent/pulse_agent.c -lm -lsocket
 ```
 
@@ -324,7 +327,7 @@ whereas on hardware they come straight from the local timer. Explicit flags over
 | `No eide interfaces found` in `serial.log` | Use `-machine pc` and `if=ide` (the CLI does) |
 | `failed to get xsave state` printed by QEMU | Harmless with WHPX; drop `-accel whpx` if the guest is unstable |
 | SSH `Connection refused/reset` during boot | The CLI retries; wait for `login:` in `serial.log` |
-| `address in use` for 2222/9090/8765 | Another QEMU or web server is running (`stop`, or set `QNX_PULSE_*_PORT`) |
+| `address in use` for 2222/9090/8765 | Another QEMU or web server is running (`stop`, or set `QNX_PULSE_*_PORT`). For the dashboard use `python cli/qnx_pulse.py dashboard --port 8766` |
 | `qcc: command not found` | Set `QNX_BASE_DIR`, or run `qnxsdp-env.bat` in your shell |
 | Priority test says "Inconclusive" | Run it again; the 30 ms hog must overlap the client's requests |
 | `Policy change failed: Operation not permitted` | The agent is unprivileged; redeploy without `--no-root` |
