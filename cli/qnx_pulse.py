@@ -231,7 +231,10 @@ def cmd_stop(_a) -> int:
 
 # ---- SSH / deploy ----------------------------------------------------------
 def ssh_connect(timeout: float = 15):
-    import paramiko
+    try:
+        import paramiko
+    except ImportError:
+        raise PulseError("paramiko is not installed; run: pip install -r requirements.txt") from None
     c = paramiko.SSHClient()
     c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     try:
@@ -347,6 +350,8 @@ def cmd_dev(a) -> int:
     rtt = d.get("rtt")
     if not isinstance(rtt, dict):
         raise PulseError("malformed STATS payload from /dev/qnxpulse")
+    for k in ("samples_total", "p50_ns", "p99_ns"):
+        require_num(rtt, k, "/dev/qnxpulse")
     print("  /dev/qnxpulse (native QNX resource manager) answers `cat`:")
     print(f"    agent {d.get('version')}  policy {d.get('policy')} prio {d.get('priority')}  "
           f"samples {rtt.get('samples_total')}  p50 {rtt.get('p50_ns', 0) / 1000:.1f} us  "
@@ -401,9 +406,14 @@ def send_burst(ms: int = 5000, payload: int = 4096) -> dict:
         return parse_agent_json(s.makefile().readline())
 
 
+def print_reply(resp: dict) -> int:
+    """Print an agent reply; exit code 1 if it carries an "error"."""
+    print(json.dumps(resp))
+    return 1 if "error" in resp else 0
+
+
 def cmd_burst(a) -> int:
-    print(json.dumps(send_burst(a.ms, a.payload)))
-    return 0
+    return print_reply(send_burst(a.ms, a.payload))
 
 
 def agent_cmd(line: str, timeout: float = 15.0) -> dict:
@@ -414,13 +424,11 @@ def agent_cmd(line: str, timeout: float = 15.0) -> dict:
 
 
 def cmd_policy(a) -> int:
-    print(json.dumps(agent_cmd(f"POLICY {a.policy}")))
-    return 0
+    return print_reply(agent_cmd(f"POLICY {a.policy}"))
 
 
 def cmd_stress(_a) -> int:
-    print(json.dumps(agent_cmd("STRESS_CPU")))
-    return 0
+    return print_reply(agent_cmd("STRESS_CPU"))
 
 
 def require_num(obj, key: str, ctx: str):

@@ -191,9 +191,9 @@ python cli/qnx_pulse.py dev --write "policy other"       # echo "policy other" >
 ```
 
 ```
-[qnx-pulse] cat /dev/qnxpulse OK (native resource manager): policy SCHED_FIFO, 22 samples
+[qnx-pulse] cat /dev/qnxpulse OK (native resource manager): policy SCHED_FIFO, 201 samples
   /dev/qnxpulse (native QNX resource manager) answers `cat`:
-    agent 0.3.0  policy SCHED_OTHER prio 10  samples 201  p50 118.0 us  p99 245.0 us
+    agent 0.3.0  policy SCHED_FIFO prio 10  samples 201  p50 118.0 us  p99 245.0 us
 ```
 
 Or log in over SSH (`ssh -p 2222 qnxuser@127.0.0.1`) and use `cat /dev/qnxpulse` / `echo "stress 1" > /dev/qnxpulse` directly.

@@ -79,6 +79,13 @@ def _agent_error(e: Exception):
     return jsonify(error=str(e)), (502 if bad_payload else 503)
 
 
+def _validate_stats_payload(data) -> bool:
+    """True if a STATS document has the fields the dashboard chart needs."""
+    return (isinstance(data, dict) and isinstance(data.get("rtt"), dict)
+            and isinstance(data["rtt"].get("recent_us"), list)
+            and isinstance(data["rtt"].get("recent_policy"), list))
+
+
 def create_app() -> Flask:
     app = Flask(__name__, static_folder=None)
 
@@ -100,9 +107,16 @@ def create_app() -> Flask:
     @app.get("/api/stats")
     def stats():
         try:
-            return jsonify(core.query_stats())
+            d = core.query_stats()
         except (OSError, ValueError, core.PulseError) as e:
             return _agent_error(e)
+        if not _validate_stats_payload(d):
+            return jsonify(error="malformed STATS payload from agent"), 502
+        return jsonify(d)
+
+    @app.get("/favicon.ico")
+    def favicon():
+        return "", 204
 
     @app.get("/api/stream")
     def stream():
@@ -110,6 +124,8 @@ def create_app() -> Flask:
             while True:
                 try:
                     for d in core.stream_stats(250):
+                        if not _validate_stats_payload(d):
+                            raise core.PulseError("malformed STATS payload from agent")
                         yield f"data: {json.dumps(d, separators=(',', ':'))}\n\n"
                 except (OSError, ValueError, core.PulseError) as e:
                     yield f"event: agent_down\ndata: {json.dumps({'error': str(e)})}\n\n"
