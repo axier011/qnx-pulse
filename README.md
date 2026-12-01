@@ -62,10 +62,57 @@ Measured on QNX 8.0 in QEMU (WHPX, 4 vCPUs): the periodic 50 ms probe during 5 s
 
 (Absolute numbers depend on your host; the *shape* is the point.)
 
+## Determinism audit (CI gate)
+
+```bash
+python cli/qnx_pulse.py wakeup-test                         # kernel timer -> pulse wake-up jitter
+python cli/qnx_pulse.py audit --with-stress --json-out audit_report.json
+python cli/qnx_pulse.py audit --profile hardware            # strict budget for a physical board
+```
+
+`audit` switches to `SCHED_FIFO`, optionally saturates the CPU for 5 s, runs `WAKEUP_TEST` and `PRIORITY_TEST` and
+computes a formal worst-case response time:
+
+```
+R_wcrt = J_wakeup(p99) + C_ipc(p99) + B_service
+Safety Slack = deadline - R_wcrt
+```
+
+* `J_wakeup(p99)` - latency from a kernel timer expiry (`timer_create` + `SIGEV_PULSE_INIT`) to `MsgReceivePulse()` returning.
+* `C_ipc(p99)` - `MsgSend()` round trip (SCHED_FIFO samples only, so old SCHED_OTHER data never pollutes the percentile).
+* `B_service` - worst round trip of a high-priority client whose low-priority server is starved by a medium hog, with priority inheritance on.
+
+Exit code `0` = `[PASS] CERTIFIED DETERMINISTIC`, `1` = `[FAIL]` (usable as a CI/CD determinism gate). Budgets:
+
+| Profile | deadline | wake-up p99 | IPC p99 |
+|---|---|---|---|
+| `qemu` (default, QEMU/WHPX virtualized CI) | 4500 us | 3500 us | 350 us |
+| `hardware` (physical board) | 1000 us | 250 us | 150 us |
+
+`--deadline-us`, `--max-wakeup-p99` and `--max-ipc-p99` override the profile.
+
+Measured on QNX 8.0 in QEMU (WHPX, 4 vCPUs, `SCHED_FIFO` prio 20, 5 s CPU+IPC stress):
+
+| Metric | Run A (first audit) | Run B (`--profile qemu`) |
+|---|---|---|
+| IPC p50 | 14.0 us | 14.8 us |
+| IPC p99 under load | **122.5 us** | 176.4 us |
+| `J_wakeup` p99 | 2703.1 us | 2715.8 us |
+| `B_service`, inheritance ON | 400.9 us | 368.2 us |
+| `B_service`, inheritance OFF | 39 603.7 us | 40 885.4 us |
+| Inheritance gain | 39603.7 / 400.9 = **98.8x** | 111.0x |
+| `R_wcrt` / slack (4500 us deadline) | 3226.4 / 1273.6 us | 3260.3 / 1239.7 us |
+
+**Why `J_wakeup` is ~2.7 ms here and sub-millisecond on hardware.** The QNX scheduler is not the bottleneck (IPC p99 is
+~120-180 us in the same VM). The timer is: in QEMU/WHPX the guest's timer interrupt is emulated and delivered through the
+Windows host, whose clock granularity and scheduling add hundreds of microseconds to milliseconds of latency to every
+expiry. On a physical board the interrupt comes straight from the local APIC/timer, so the same test is expected to stay
+well under a millisecond. Use `--profile hardware` there.
+
 ## Layout
 
-* `agent/pulse_agent.c` – native agent. TCP commands: `STATS`, `STREAM [ms]`, `POLICY FIFO|OTHER`, `STRESS_CPU`, `PRIORITY_TEST`, `BURST [ms] [bytes]`.
-* `cli/qnx_pulse.py` – `doctor build boot deploy up down stop stats watch policy stress priority-test burst dashboard`.
+* `agent/pulse_agent.c` – native agent. TCP commands: `STATS`, `STREAM [ms]`, `POLICY FIFO|OTHER`, `STRESS_CPU`, `PRIORITY_TEST`, `WAKEUP_TEST [period_us] [samples]`, `BURST [ms] [bytes]`.
+* `cli/qnx_pulse.py` – `doctor build boot deploy up down stop stats watch policy stress priority-test wakeup-test audit burst dashboard`.
 * `dashboard/` – Flask API (`/api/stats|stream|policy|stress|priority-test|burst|report|up|down`) and a dependency-free HTML/canvas UI.
 * `codelab/README.md` – step-by-step tutorial (English).
 

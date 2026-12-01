@@ -2,6 +2,7 @@
 """qnx-pulse CLI: boot QNX 8.0 in QEMU, deploy pulse_agent, watch QNX IPC latency.
 
 Typical use (from the repo root):
+    python cli/qnx_pulse.py audit --with-stress --json-out audit_report.json   # CI determinism gate
     python cli/qnx_pulse.py doctor      # check the toolchain
     python cli/qnx_pulse.py up          # build + boot + deploy + start agent
     python cli/qnx_pulse.py watch       # live terminal view
@@ -331,6 +332,118 @@ def cmd_priority(_a) -> int:
     return 0
 
 
+def cmd_wakeup(a) -> int:
+    r = agent_cmd(f"WAKEUP_TEST {a.period_us} {a.samples}", 60)
+    if "error" in r:
+        raise PulseError(r["error"])
+    w = r["wakeup_test"]
+    if "error" in w:
+        raise PulseError(w["error"])
+    print(f"  kernel timer wake-up jitter  (period {w['period_us']} us, {w['samples']} samples, "
+          f"SCHED_FIFO prio {w['priority']})")
+    for k, label in (("min_jitter_us", "min"), ("mean_jitter_us", "mean"), ("stddev_us", "stddev"),
+                     ("p50_jitter_us", "p50"), ("p99_jitter_us", "p99"), ("max_jitter_us", "max")):
+        print(f"    {label:<7} {w[k]:10.2f} us")
+    return 0
+
+
+PROFILES = {
+    "qemu": {"label": "QEMU/WHPX Virtualized CI",
+             "deadline_us": 4500.0, "max_wakeup_p99": 3500.0, "max_ipc_p99": 350.0},
+    "hardware": {"label": "Target Hardware",
+                 "deadline_us": 1000.0, "max_wakeup_p99": 250.0, "max_ipc_p99": 150.0},
+}
+
+
+def cmd_audit(a) -> int:
+    """Determinism gate: R_wcrt = J_wakeup(p99) + C_ipc(p99) + B_service; slack = deadline - R_wcrt."""
+    prof = PROFILES[a.profile]
+    for k in ("deadline_us", "max_wakeup_p99", "max_ipc_p99"):    # explicit flags override the profile
+        if getattr(a, k) is None:
+            setattr(a, k, prof[k])
+    log(f"profile {a.profile}: deadline {a.deadline_us:g} us, wake-up p99 <= {a.max_wakeup_p99:g} us, "
+        f"IPC p99 <= {a.max_ipc_p99:g} us")
+    log("POLICY FIFO")
+    pol = agent_cmd("POLICY FIFO")
+    if not pol.get("ok"):
+        raise PulseError(f"cannot switch to SCHED_FIFO: {pol.get('error', pol)}")
+    if a.with_stress:
+        log("STRESS_CPU (5 s): 4 CPU hogs + IPC burst")
+        agent_cmd("STRESS_CPU")
+        time.sleep(0.3)
+    log(f"WAKEUP_TEST {a.wakeup_period_us} {a.wakeup_samples}")
+    wk = agent_cmd(f"WAKEUP_TEST {a.wakeup_period_us} {a.wakeup_samples}", 60).get("wakeup_test", {})
+    if "error" in wk:
+        raise PulseError("wakeup test: " + wk["error"])
+    log("PRIORITY_TEST")
+    pt = agent_cmd("PRIORITY_TEST", 90).get("priority_test") or {}
+    if "trials" not in pt:
+        raise PulseError("priority test failed: " + json.dumps(pt))
+    if a.with_stress:
+        time.sleep(5.3)                       # let the stress window end so its samples are in the ring
+    st = query_stats()
+    rtt = st["rtt"]
+    c_ipc = rtt["p99_ns"] / 1000.0
+    j_wk = wk["p99_jitter_us"]
+    trial = pt["trials"][1]                   # inheritance ON, medium hog running
+    b_srv = trial["max_us"]
+    r_wcrt = j_wk + c_ipc + b_srv
+    slack = a.deadline_us - r_wcrt
+    avoided = bool(pt.get("inversion_avoided"))
+
+    checks = [
+        ("IPC p99 <= %g us" % a.max_ipc_p99, c_ipc <= a.max_ipc_p99, f"{c_ipc:.1f} us"),
+        ("wake-up p99 <= %g us" % a.max_wakeup_p99, j_wk <= a.max_wakeup_p99, f"{j_wk:.1f} us"),
+        ("safety slack >= 0", slack >= 0, f"{slack:.1f} us"),
+        ("priority inversion avoided", avoided, str(avoided)),
+    ]
+    ok = all(c[1] for c in checks)
+
+    line = "=" * 74
+    print(f"\n{line}\n  qnx-pulse  DETERMINISM CERTIFICATION   (QNX SDP 8.0, agent {st.get('version')})\n{line}")
+    print(f"  Target Profile         : {prof['label']}  (--profile {a.profile})")
+    print(f"  policy under test      : {st['policy']} prio {st['priority']}   "
+          f"stress: {'CPU x4 + IPC burst' if a.with_stress else 'none'}")
+    print(f"  IPC samples (FIFO only): {rtt['policy_window']}   wake-up samples: {wk['samples']} @ {wk['period_us']} us")
+    print("-" * 74)
+    print(f"  J_wakeup  (timer->pulse p99)     {j_wk:10.1f} us   (max {wk['max_jitter_us']:.1f}, stddev {wk['stddev_us']:.1f})")
+    print(f"  C_ipc     (MsgSend RTT p99)      {c_ipc:10.1f} us   (p50 {rtt['p50_ns']/1000:.1f}, max {rtt['window_max_ns']/1000:.1f})")
+    b_noinh = pt["trials"][2]["max_us"]
+    gain = b_noinh / b_srv if b_srv else 0.0
+    print(f"  B_service (inheritance on, max)  {b_srv:10.1f} us   (no inheritance: {b_noinh:.1f} us)")
+    print(f"  Priority-inheritance gain        {b_noinh:.1f} us / {b_srv:.1f} us = {gain:.1f}x")
+    print("-" * 74)
+    print(f"  R_wcrt = J + C + B               {r_wcrt:10.1f} us")
+    print(f"  deadline                         {a.deadline_us:10.1f} us")
+    print(f"  SAFETY SLACK                     {slack:10.1f} us")
+    print("-" * 74)
+    for name, passed, val in checks:
+        print(f"  [{'PASS' if passed else 'FAIL'}] {name:<34} measured {val}")
+    print(line)
+    print("  [PASS] CERTIFIED DETERMINISTIC (exit=0)" if ok else "  [FAIL] NOT DETERMINISTIC (exit=1)")
+    print(line)
+
+    report = {
+        "verdict": "PASS" if ok else "FAIL",
+        "profile": a.profile,
+        "inheritance_gain_x": round(gain, 1),
+        "thresholds": {"deadline_us": a.deadline_us, "max_ipc_p99_us": a.max_ipc_p99,
+                       "max_wakeup_p99_us": a.max_wakeup_p99, "with_stress": a.with_stress},
+        "wcrt": {"j_wakeup_p99_us": j_wk, "c_ipc_p99_us": c_ipc, "b_service_us": b_srv,
+                 "r_wcrt_us": r_wcrt, "safety_slack_us": slack},
+        "checks": [{"name": n, "pass": p_, "measured": v} for n, p_, v in checks],
+        "wakeup_test": wk, "priority_test": pt,
+        "rtt": {k: rtt[k] for k in ("p50_ns", "p90_ns", "p99_ns", "p999_ns", "mean_ns", "stddev_ns",
+                                     "window_min_ns", "window_max_ns", "jitter_ns", "policy_window")},
+        "agent": {"version": st.get("version"), "policy": st["policy"], "priority": st["priority"]},
+        "timestamp_ns": st.get("timestamp_ns"),
+    }
+    if a.json_out:
+        Path(a.json_out).write_text(json.dumps(report, indent=2), encoding="utf-8")
+        log(f"report written to {a.json_out}")
+    return 0 if ok else 1
+
+
 def cmd_stats(_a) -> int:
     print(json.dumps(query_stats(), indent=2))
     return 0
@@ -427,6 +540,19 @@ def main(argv=None) -> int:
     pl.add_argument("policy", choices=["fifo", "other"])
     add("stress", cmd_stress, "STRESS_CPU: 4 CPU hogs + IPC burst for 5 s")
     add("priority-test", cmd_priority, "priority-inheritance experiment (3 threads: prio 10/15/25)")
+    wt = add("wakeup-test", cmd_wakeup, "WAKEUP_TEST: kernel timer -> pulse wake-up jitter")
+    wt.add_argument("--period-us", type=int, default=500)
+    wt.add_argument("--samples", type=int, default=200)
+    au = add("audit", cmd_audit, "determinism gate (WCRT + safety slack); exit 0 = PASS, 1 = FAIL")
+    au.add_argument("--profile", choices=sorted(PROFILES), default="qemu",
+                    help="budget preset: qemu (default: 4500/3500/350 us) or hardware (1000/250/150 us)")
+    au.add_argument("--deadline-us", type=float, default=None, help="override the profile deadline")
+    au.add_argument("--max-ipc-p99", type=float, default=None, help="override the profile IPC p99 limit")
+    au.add_argument("--max-wakeup-p99", type=float, default=None, help="override the profile wake-up p99 limit")
+    au.add_argument("--wakeup-period-us", type=int, default=500)
+    au.add_argument("--wakeup-samples", type=int, default=200)
+    au.add_argument("--with-stress", action="store_true", help="run STRESS_CPU (5 s) during the measurement")
+    au.add_argument("--json-out", default=None, help="write the full report to this file")
     add("stats", cmd_stats, "print one JSON sample from the agent")
     w = add("watch", cmd_watch, "live terminal view")
     w.add_argument("--period", type=int, default=250)

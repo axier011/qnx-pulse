@@ -20,6 +20,7 @@
  *   POLICY FIFO|OTHER    switch scheduling policy of the measuring threads
  *   STRESS_CPU           4 CPU workers + IPC burst for 5 s
  *   PRIORITY_TEST        priority-inheritance experiment (~1 s, blocks, returns result)
+ *   WAKEUP_TEST [us] [n] kernel timer -> pulse wake-up jitter (default 500 us, 200 samples)
  *   BURST [ms] [bytes]   IPC burst only
  *   QUIT
  *
@@ -45,6 +46,7 @@
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/neutrino.h>
+#include <sys/siginfo.h>
 #include <sys/iomsg.h>
 #include <sys/syspage.h>
 #include <sys/procfs.h>
@@ -54,7 +56,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#define AGENT_VERSION   "0.2.0"
+#define AGENT_VERSION   "0.3.0"
 #define RING_SIZE       4096
 #define RECENT_POINTS   400         /* samples (and their policy) per JSON    */
 #define MAX_PAYLOAD     4096
@@ -116,6 +118,8 @@ static volatile uint64_t g_stress_count   = 0;
 static pthread_mutex_t g_pt_lock = PTHREAD_MUTEX_INITIALIZER;  /* one PRIORITY_TEST at a time */
 static pthread_mutex_t g_pt_res_lock = PTHREAD_MUTEX_INITIALIZER;
 static char     g_pt_json[3072];         /* last priority-test result      */
+static pthread_mutex_t g_wk_lock = PTHREAD_MUTEX_INITIALIZER;  /* one WAKEUP_TEST at a time */
+static char     g_wk_json[1024];         /* last wakeup-test result        */
 
 static uint64_t cycles_to_ns(uint64_t c)
 {
@@ -487,6 +491,117 @@ static int priority_test(char *out, size_t cap)
     return off;
 }
 
+/* ---- WAKEUP_TEST: kernel timer -> pulse -> MsgReceivePulse jitter -------- */
+#define WK_MAX_SAMPLES 2000
+
+static int cmp_dbl(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+static double pct_d(const double *sorted, int n, double p)
+{
+    int i;
+    if (n <= 0) return 0;
+    i = (int)ceil(p / 100.0 * n) - 1;
+    if (i < 0) i = 0;
+    if (i >= n) i = n - 1;
+    return sorted[i];
+}
+
+/* Runs in the calling (TCP client) thread, temporarily raised to SCHED_FIFO g_rt_prio+2. */
+static int wakeup_test(int period_us, int samples, char *out, size_t cap)
+{
+    struct sigevent ev;
+    struct itimerspec its;
+    struct timespec t0;
+    struct _pulse pulse;
+    timer_t tid;
+    int chid, coid = -1, i, got = 0, rc, off = 0, prio = g_rt_prio + 2, raised;
+    uint64_t c0, base_c = 0, per_c = 0, now0, first_ns, tmo = 2000000000ull;
+    double *jit, mean = 0, var = 0, sd;
+    const char *err = NULL;
+
+    if (period_us < 50) period_us = 50;
+    if (period_us > 1000000) period_us = 1000000;
+    if (samples < 10) samples = 10;
+    if (samples > WK_MAX_SAMPLES) samples = WK_MAX_SAMPLES;
+    if (prio > 63) prio = 63;
+    if (pthread_mutex_trylock(&g_wk_lock) != 0)
+        return snprintf(out, cap, "{\"error\":\"wakeup test already running\"}");
+    jit = malloc(sizeof(double) * (size_t)samples);
+    if (!jit) {
+        pthread_mutex_unlock(&g_wk_lock);
+        return snprintf(out, cap, "{\"error\":\"out of memory\"}");
+    }
+
+    raised = (set_policy(pthread_self(), 1, prio) == 0);
+    chid = ChannelCreate(_NTO_CHF_PRIVATE);
+    if (chid != -1) coid = ConnectAttach(0, 0, chid, _NTO_SIDE_CHANNEL, 0);
+    if (chid == -1 || coid == -1) {
+        err = "channel setup failed";
+    } else {
+        SIGEV_PULSE_INIT(&ev, coid, prio, _PULSE_CODE_MINAVAIL, 0);
+        if (timer_create(CLOCK_MONOTONIC, &ev, &tid) == -1) {
+            err = "timer_create failed";
+        } else {
+            /* absolute start = now + 5 periods; calibrate TSC <-> CLOCK_MONOTONIC back to back */
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            c0 = ClockCycles();
+            now0 = (uint64_t)t0.tv_sec * 1000000000ull + (uint64_t)t0.tv_nsec;
+            first_ns = now0 + 5ull * (uint64_t)period_us * 1000ull;
+            base_c = c0 + (first_ns - now0) * g_cps / 1000000000ull;
+            per_c = (uint64_t)period_us * g_cps / 1000000ull;
+            /* One-shot absolute timer re-armed for every sample: expected instant k is
+             * first_ns + k*period. A free-running periodic timer would be rounded to the
+             * kernel tick and drift away from the ideal grid; this measures wake-up latency. */
+            per_c = (uint64_t)period_us * g_cps / 1000000ull;
+            while (got < samples) {
+                uint64_t tgt = first_ns + (uint64_t)got * (uint64_t)period_us * 1000ull, c1;
+                memset(&its, 0, sizeof(its));
+                its.it_value.tv_sec = (time_t)(tgt / 1000000000ull);
+                its.it_value.tv_nsec = (long)(tgt % 1000000000ull);
+                if (timer_settime(tid, TIMER_ABSTIME, &its, NULL) == -1) { err = "timer_settime failed"; break; }
+                TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_RECEIVE, NULL, &tmo, NULL);
+                rc = MsgReceivePulse(chid, &pulse, sizeof(pulse), NULL);
+                if (rc == -1) { err = "pulse timeout"; break; }
+                c1 = ClockCycles();
+                jit[got] = (double)((int64_t)c1 - (int64_t)(base_c + (uint64_t)got * per_c))
+                           * 1e6 / (double)g_cps;
+                got++;
+            }
+            timer_delete(tid);
+        }
+    }
+    if (coid != -1) ConnectDetach(coid);
+    if (chid != -1) ChannelDestroy(chid);
+    if (raised) set_policy(pthread_self(), g_policy_fifo, g_rt_prio);
+
+    if (err || got < 10) {
+        off = snprintf(out, cap, "{\"error\":\"%s\"}", err ? err : "too few samples");
+        free(jit);
+        pthread_mutex_unlock(&g_wk_lock);
+        return off;
+    }
+    for (i = 0; i < got; i++) mean += jit[i];
+    mean /= got;
+    for (i = 0; i < got; i++) var += (jit[i] - mean) * (jit[i] - mean);
+    sd = got > 1 ? sqrt(var / (got - 1)) : 0;
+    qsort(jit, (size_t)got, sizeof(double), cmp_dbl);
+    off = snprintf(out, cap,
+        "{\"period_us\":%d,\"samples\":%d,\"priority\":%d,\"min_jitter_us\":%.2f,"
+        "\"mean_jitter_us\":%.2f,\"stddev_us\":%.2f,\"p50_jitter_us\":%.2f,"
+        "\"p99_jitter_us\":%.2f,\"max_jitter_us\":%.2f}",
+        period_us, got, prio, jit[0], mean, sd, pct_d(jit, got, 50), pct_d(jit, got, 99), jit[got - 1]);
+    free(jit);
+    pthread_mutex_lock(&g_pt_res_lock);
+    snprintf(g_wk_json, sizeof(g_wk_json), "%s", out);
+    pthread_mutex_unlock(&g_pt_res_lock);
+    pthread_mutex_unlock(&g_wk_lock);
+    return off;
+}
+
 /* ---- /proc: totals + top processes ------------------------------------- */
 typedef struct {
     int      pid;
@@ -648,7 +763,7 @@ static int build_json(char *out, size_t cap)
     static __thread uint8_t  wpol[RING_SIZE];
     uint64_t total, errors;
     uint32_t amin, amax;
-    int n, i, off = 0, prio = 0;
+    int n, nf, i, off = 0, prio = 0;
     double mean = 0, var = 0, sd;
     sysmetrics_t m;
     const char *pol_name;
@@ -662,12 +777,20 @@ static int build_json(char *out, size_t cap)
     }
     pthread_mutex_unlock(&g_lock);
 
-    memcpy(srt, win, (size_t)n * sizeof(uint32_t));
-    qsort(srt, (size_t)n, sizeof(uint32_t), cmp_u32);
-    for (i = 0; i < n; i++) mean += win[i];
-    if (n) mean /= n;
-    for (i = 0; i < n; i++) var += (win[i] - mean) * (win[i] - mean);
-    sd = n > 1 ? sqrt(var / (n - 1)) : 0;
+    /* statistics only over samples taken under the policy active right now, so old
+     * SCHED_OTHER samples never contaminate the percentiles after switching to FIFO.
+     * recent_us / recent_policy below still use the unfiltered window (chart). */
+    {
+        uint8_t cur = g_policy_fifo ? 1 : 0;
+        nf = 0;
+        for (i = 0; i < n; i++)
+            if (wpol[i] == cur) srt[nf++] = win[i];
+    }
+    qsort(srt, (size_t)nf, sizeof(uint32_t), cmp_u32);
+    for (i = 0; i < nf; i++) mean += srt[i];
+    if (nf) mean /= nf;
+    for (i = 0; i < nf; i++) var += (srt[i] - mean) * (srt[i] - mean);
+    sd = nf > 1 ? sqrt(var / (nf - 1)) : 0;
 
     read_metrics(&m);
     pol_name = active_policy(&prio);
@@ -690,12 +813,12 @@ static int build_json(char *out, size_t cap)
     ADD("\"rtt\":{\"samples_total\":%llu,\"errors\":%llu,\"window\":%d,"
         "\"min_ns\":%u,\"max_ns\":%u,\"mean_ns\":%.1f,\"stddev_ns\":%.1f,"
         "\"p50_ns\":%u,\"p90_ns\":%u,\"p99_ns\":%u,\"p999_ns\":%u,"
-        "\"window_min_ns\":%u,\"window_max_ns\":%u,\"jitter_ns\":%u,\"last_ns\":%u,",
+        "\"window_min_ns\":%u,\"window_max_ns\":%u,\"jitter_ns\":%u,\"last_ns\":%u,\"policy_window\":%d,",
         (unsigned long long)total, (unsigned long long)errors, n,
         total ? amin : 0, amax, mean, sd,
-        pct(srt, n, 50), pct(srt, n, 90), pct(srt, n, 99), pct(srt, n, 99.9),
-        n ? srt[0] : 0, n ? srt[n - 1] : 0,
-        n ? srt[n - 1] - srt[0] : 0, n ? win[n - 1] : 0);
+        pct(srt, nf, 50), pct(srt, nf, 90), pct(srt, nf, 99), pct(srt, nf, 99.9),
+        nf ? srt[0] : 0, nf ? srt[nf - 1] : 0,
+        nf ? srt[nf - 1] - srt[0] : 0, n ? win[n - 1] : 0, nf);
     {
         int r = n < RECENT_POINTS ? n : RECENT_POINTS;
         ADD("\"recent_us\":[");
@@ -721,7 +844,8 @@ static int build_json(char *out, size_t cap)
     ADD("],");
 
     pthread_mutex_lock(&g_pt_res_lock);
-    ADD("\"priority_test\":%s}", g_pt_json[0] ? g_pt_json : "null");
+    ADD("\"priority_test\":%s,", g_pt_json[0] ? g_pt_json : "null");
+    ADD("\"wakeup_test\":%s}", g_wk_json[0] ? g_wk_json : "null");
     pthread_mutex_unlock(&g_pt_res_lock);
     return off;
 }
@@ -823,6 +947,16 @@ static void *client_thread(void *arg)
                                rl == -2 ? "priority test already running" : "priority test failed");
             free(res);
             if (reply(fd, json, len) < 0) break;
+        } else if (strncasecmp(req, "WAKEUP_TEST", 11) == 0) {
+            int per = 500, smp = 200;
+            char *res = malloc(2048);
+            sscanf(req + 11, "%d %d", &per, &smp);
+            if (res) {
+                int rl = wakeup_test(per, smp, res, 2048);
+                len = snprintf(json, JSON_BUF, "{\"wakeup_test\":%.*s}", rl, res);
+                free(res);
+            } else len = snprintf(json, JSON_BUF, "{\"error\":\"out of memory\"}");
+            if (reply(fd, json, len) < 0) break;
         } else if (strncasecmp(req, "BURST", 5) == 0) {
             int ms = 5000, bytes = 4096;
             sscanf(req + 5, "%d %d", &ms, &bytes);
@@ -841,7 +975,7 @@ static void *client_thread(void *arg)
             break;
         } else {
             len = snprintf(json, JSON_BUF, "{\"error\":\"commands: STATS | STREAM [ms] | "
-                "POLICY FIFO|OTHER | STRESS_CPU | PRIORITY_TEST | BURST [ms] [bytes] | QUIT\"}");
+                "POLICY FIFO|OTHER | STRESS_CPU | PRIORITY_TEST | WAKEUP_TEST [period_us] [samples] | BURST [ms] [bytes] | QUIT\"}");
             if (reply(fd, json, len) < 0) break;
         }
     }

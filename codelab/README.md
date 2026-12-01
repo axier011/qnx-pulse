@@ -229,14 +229,95 @@ Reading it: the 300 µs floor is the artificial work the server does. With inher
 (the client's) and the hog barely matters (+30 µs). Without it the server stays at 10, waits for the hog's 30 ms slice and the
 high-priority client sees up to ~30 ms. The kernel solved the inversion with no locks and no application code.
 
-## 11. More ideas
+## 11. Determinism audit: a CI gate for real-time latency (30 min)
+
+Goal: turn the measurements into a pass/fail certificate with a formal worst-case response time.
+
+**Step 1 - wake-up jitter (5 min).** Measure how late the kernel wakes a thread that waits for a timer pulse:
+
+```bash
+python cli/qnx_pulse.py wakeup-test
+```
+
+```
+  kernel timer wake-up jitter  (period 500 us, 200 samples, SCHED_FIFO prio 22)
+    min            1.67 us
+    mean         799.79 us
+    stddev       535.38 us
+    p50          746.50 us
+    p99         2169.93 us
+    max         2647.31 us
+```
+
+The agent raises one thread to `SCHED_FIFO` (agent priority + 2), creates a private channel (`ChannelCreate(_NTO_CHF_PRIVATE)`),
+and for every sample arms a one-shot absolute timer (`timer_create` with `SIGEV_PULSE_INIT`, `TIMER_ABSTIME`). It receives the
+pulse with `MsgReceivePulse()` and compares `ClockCycles()` against the expected instant. Why one-shot and not periodic? A
+periodic timer is rounded to the kernel tick and drifts away from the ideal grid (we saw 0 -> 360 ms of fake "jitter"); re-arming
+at absolute times measures the real wake-up latency.
+
+**Step 2 - the formal bound (5 min).** The audit combines three measured terms:
+
+```
+R_wcrt = J_wakeup(p99) + C_ipc(p99) + B_service
+Safety Slack = deadline_us - R_wcrt
+```
+
+**Step 3 - run it under load (10 min).**
+
+```bash
+python cli/qnx_pulse.py audit --with-stress --json-out audit_report.json
+```
+
+Expected output (your numbers will differ slightly):
+
+```
+  Target Profile         : QEMU/WHPX Virtualized CI  (--profile qemu)
+  policy under test      : SCHED_FIFO prio 20   stress: CPU x4 + IPC burst
+  J_wakeup  (timer->pulse p99)         2715.8 us   (max 2938.8, stddev 647.7)
+  C_ipc     (MsgSend RTT p99)           176.4 us   (p50 14.8, max 299.4)
+  B_service (inheritance on, max)       368.2 us   (no inheritance: 40885.4 us)
+  Priority-inheritance gain        40885.4 us / 368.2 us = 111.0x
+  R_wcrt = J + C + B                   3260.3 us
+  deadline                             4500.0 us
+  SAFETY SLACK                         1239.7 us
+  [PASS] IPC p99 <= 350 us ...  [PASS] wake-up p99 <= 3500 us ...
+  [PASS] CERTIFIED DETERMINISTIC (exit=0)
+```
+
+Reference run on the same VM: IPC p50 14.0 us, p99 under load 122.5 us, inheritance 400.9 us vs 39 603.7 us without it
+(**98.8x**). Because the statistics only use samples of the policy that is active now, switching from `SCHED_OTHER` to
+`SCHED_FIFO` never leaves old samples in the percentiles.
+
+**Step 4 - see it fail (5 min).** Apply the physical-board budget in the VM:
+
+```bash
+python cli/qnx_pulse.py audit --with-stress --profile hardware ; echo "exit=$?"
+```
+
+It prints `[FAIL] NOT DETERMINISTIC (exit=1)`: `J_wakeup` is ~2.7 ms against a 250 us limit. This is the honest result for a
+virtualized timer, not a scheduler problem: in QEMU/WHPX timer interrupts are emulated and delivered via the Windows host,
+whereas on hardware they come straight from the local timer. Explicit flags override a profile
+(`--deadline-us`, `--max-wakeup-p99`, `--max-ipc-p99`).
+
+**Step 5 - use it in CI (5 min).** `audit` exits `0` on PASS and `1` on FAIL, so a pipeline step is just
+`python cli/qnx_pulse.py audit --with-stress --json-out audit_report.json` (the file is git-ignored).
+
+| Symptom | Fix |
+|---|---|
+| `wakeup test already running` | Wait for the previous test; only one runs at a time |
+| `cannot switch to SCHED_FIFO` | The agent is unprivileged; redeploy without `--no-root` |
+| `pulse timeout` | The VM is starved; retry, or lower `--wakeup-samples` |
+| `[FAIL]` on wake-up p99 in QEMU | Expected with `--profile hardware`; use the default `qemu` profile |
+| Results vary between runs | Compare shapes and slack, not exact microseconds; emulation adds noise |
+
+## 12. More ideas
 
 * `deploy --payload 4096` – copy cost versus message size; `deploy --interval 1` – 50× more samples.
 * `deploy --prio 0` starts the agent in `SCHED_OTHER`; `deploy --no-root` shows the limited `/proc` view of an unprivileged agent.
 * Add a `MsgSendPulse` comparison, or a second *process* as the server instead of a thread.
 * Export the JSON report and plot it in a notebook.
 
-## 12. Troubleshooting
+## 13. Troubleshooting
 
 | Symptom | Fix |
 |---------|-----|
@@ -249,7 +330,7 @@ high-priority client sees up to ~30 ms. The kernel solved the inversion with no 
 | `Policy change failed: Operation not permitted` | The agent is unprivileged; redeploy without `--no-root` |
 | Absolute latencies look high | Normal under emulation: vCPUs are scheduled by the host. Compare shapes, not absolutes |
 
-## 13. Clean up
+## 14. Clean up
 
 ```bash
 python cli/qnx_pulse.py down            # stops the agent and QEMU
