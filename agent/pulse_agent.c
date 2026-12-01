@@ -20,6 +20,7 @@
  *   POLICY FIFO|OTHER    switch scheduling policy of the measuring threads
  *   STRESS_CPU           4 CPU workers + IPC burst for 5 s
  *   PRIORITY_TEST        priority-inheritance experiment (~1 s, blocks, returns result)
+ * Also exposes /dev/qnxpulse (resource manager): `cat` = STATS JSON, `echo "policy fifo" > ...`.
  *   WAKEUP_TEST [us] [n] kernel timer -> pulse wake-up jitter (default 500 us, 200 samples)
  *   BURST [ms] [bytes]   IPC burst only
  *   QUIT
@@ -48,6 +49,8 @@
 #include <sys/neutrino.h>
 #include <sys/siginfo.h>
 #include <sys/iomsg.h>
+#include <sys/iofunc.h>
+#include <sys/dispatch.h>
 #include <sys/syspage.h>
 #include <sys/procfs.h>
 #include <sys/netmgr.h>
@@ -282,7 +285,7 @@ static void *burst_thread(void *arg)
     if (coid == -1) return NULL;
     memset(&msg, 0xA5, sizeof(msg));
     msg.type = MSG_PING;
-    while (g_run && now_ns() < until) {
+    while (g_run && now_ns() < until && g_burst_until_ns != 0) {
         msg.seq++;
         if (MsgSend(coid, &msg, len, &rep, sizeof(rep)) != -1) g_burst_msgs++;
         sleep_us(10);
@@ -893,6 +896,156 @@ static int do_policy(const char *arg, char *out, size_t cap)
     return off;
 }
 
+/* ---- /dev/qnxpulse: native QNX resource manager ---------------------------
+ * Second interface next to the TCP server (:9090). `cat /dev/qnxpulse` returns the same JSON
+ * as STATS; `echo "policy fifo" > /dev/qnxpulse` drives the agent. Needs root to register the
+ * name in the pathname space; without it a warning is printed and only TCP is served. */
+typedef struct {
+    iofunc_ocb_t hdr;
+    char        *snap;                      /* JSON snapshot taken when a read pass starts (offset 0) */
+    int          len;
+} pulse_ocb_t;
+
+static resmgr_connect_funcs_t g_rm_connect;
+static resmgr_io_funcs_t      g_rm_io;
+static iofunc_attr_t          g_rm_attr;
+
+static iofunc_ocb_t *pulse_ocb_calloc(resmgr_context_t *ctp, iofunc_attr_t *attr)
+{
+    pulse_ocb_t *o = calloc(1, sizeof(*o));
+    (void)ctp; (void)attr;
+    return o ? &o->hdr : NULL;
+}
+
+static void pulse_ocb_free(iofunc_ocb_t *ocb)
+{
+    pulse_ocb_t *o = (pulse_ocb_t *)ocb;
+    free(o->snap);
+    free(o);
+}
+
+static iofunc_funcs_t g_rm_ocb_funcs = { _IOFUNC_NFUNCS, pulse_ocb_calloc, pulse_ocb_free };
+static iofunc_mount_t g_rm_mount     = { 0, 0, 0, 0, &g_rm_ocb_funcs };
+
+static int pulse_io_read(resmgr_context_t *ctp, io_read_t *msg, iofunc_ocb_t *ocb)
+{
+    pulse_ocb_t *o = (pulse_ocb_t *)ocb;
+    int status, nleft, nbytes;
+
+    if ((status = iofunc_read_verify(ctp, msg, ocb, NULL)) != EOK) return status;
+    if ((msg->i.xtype & _IO_XTYPE_MASK) != _IO_XTYPE_NONE) return ENOSYS;
+
+    if (ocb->offset == 0 || o->snap == NULL) {          /* new read pass: fresh consistent snapshot */
+        char *buf = malloc(JSON_BUF + 2);
+        if (!buf) return ENOMEM;
+        o->len = build_json(buf, JSON_BUF);
+        buf[o->len++] = '\n';
+        free(o->snap);
+        o->snap = buf;
+    }
+    nleft = o->len - (int)ocb->offset;
+    if (nleft < 0) nleft = 0;
+    nbytes = (int)msg->i.nbytes < nleft ? (int)msg->i.nbytes : nleft;
+    _IO_SET_READ_NBYTES(ctp, nbytes);
+    if (nbytes > 0) {
+        SETIOV(ctp->iov, o->snap + ocb->offset, nbytes);
+        ocb->offset += nbytes;
+    }
+    if (msg->i.nbytes > 0) ocb->attr->flags |= IOFUNC_ATTR_ATIME;
+    return nbytes > 0 ? _RESMGR_NPARTS(1) : _RESMGR_NPARTS(0);
+}
+
+static void stop_stress(void)
+{
+    g_stress_until_ns = 0;
+    g_burst_until_ns  = 0;
+}
+
+/* returns 0 on success, errno otherwise */
+static int pulse_exec_text(char *cmd)
+{
+    char tmp[512];
+    char *e = cmd + strlen(cmd);
+    while (e > cmd && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) *--e = 0;
+    while (*cmd == ' ' || *cmd == '\t') cmd++;
+
+    if (strncasecmp(cmd, "policy", 6) == 0) {
+        do_policy(cmd + 6, tmp, sizeof(tmp));
+        return strstr(tmp, "\"ok\":true") ? 0 : (strstr(tmp, "usage") ? EINVAL : EPERM);
+    }
+    if (strncasecmp(cmd, "stress_cpu", 10) == 0 || strncasecmp(cmd, "stress", 6) == 0) {
+        const char *arg = cmd + (strncasecmp(cmd, "stress_cpu", 10) == 0 ? 10 : 6);
+        while (*arg == ' ') arg++;
+        if (*arg == '0') { stop_stress(); return 0; }
+        start_stress();                                 /* "stress", "stress 1": busy is not an error */
+        return 0;
+    }
+    if (strncasecmp(cmd, "burst", 5) == 0) {
+        int ms = 5000, bytes = 4096;
+        sscanf(cmd + 5, "%d %d", &ms, &bytes);
+        if (ms < 100) ms = 100;
+        if (ms > 60000) ms = 60000;
+        if (bytes < 0) bytes = 0;
+        if (bytes > MAX_PAYLOAD) bytes = MAX_PAYLOAD;
+        start_burst(ms, bytes);
+        return 0;
+    }
+    return EINVAL;
+}
+
+static int pulse_io_write(resmgr_context_t *ctp, io_write_t *msg, iofunc_ocb_t *ocb)
+{
+    char buf[256];
+    int status, n;
+
+    if ((status = iofunc_write_verify(ctp, msg, ocb, NULL)) != EOK) return status;
+    if ((msg->i.xtype & _IO_XTYPE_MASK) != _IO_XTYPE_NONE) return ENOSYS;
+
+    n = (int)msg->i.nbytes;
+    if (n > (int)sizeof(buf) - 1) n = (int)sizeof(buf) - 1;
+    if (resmgr_msgread(ctp, buf, (size_t)n, sizeof(msg->i)) != n) return EIO;
+    buf[n] = 0;
+    if ((status = pulse_exec_text(buf)) != 0) return status;
+
+    _IO_SET_WRITE_NBYTES(ctp, msg->i.nbytes);
+    if (msg->i.nbytes > 0) ocb->attr->flags |= IOFUNC_ATTR_MTIME | IOFUNC_ATTR_CTIME;
+    return _RESMGR_NPARTS(0);
+}
+
+static void *resmgr_thread(void *arg)
+{
+    dispatch_t *dpp;
+    resmgr_attr_t rattr;
+    dispatch_context_t *ctp;
+    (void)arg;
+
+    dpp = dispatch_create();
+    if (!dpp) { fprintf(stderr, "pulse_agent: dispatch_create failed: %s (no /dev/qnxpulse)\n", strerror(errno)); return NULL; }
+    memset(&rattr, 0, sizeof(rattr));
+    rattr.nparts_max = 1;
+    rattr.msg_max_size = 2048;
+    iofunc_func_init(_RESMGR_CONNECT_NFUNCS, &g_rm_connect, _RESMGR_IO_NFUNCS, &g_rm_io);
+    g_rm_io.read  = pulse_io_read;
+    g_rm_io.write = pulse_io_write;
+    iofunc_attr_init(&g_rm_attr, S_IFNAM | 0666, 0, 0);
+    g_rm_attr.mount = &g_rm_mount;
+    if (resmgr_attach(dpp, &rattr, "/dev/qnxpulse", _FTYPE_ANY, 0, &g_rm_connect, &g_rm_io, &g_rm_attr) == -1) {
+        fprintf(stderr, "pulse_agent: warning: cannot register /dev/qnxpulse (%s; run as root). TCP :%d still served\n",
+                strerror(errno), g_port);
+        return NULL;
+    }
+    ctp = dispatch_context_alloc(dpp);
+    if (!ctp) { fprintf(stderr, "pulse_agent: dispatch_context_alloc failed\n"); return NULL; }
+    printf("pulse_agent: resource manager /dev/qnxpulse registered\n");
+    fflush(stdout);
+    while (g_run) {
+        ctp = dispatch_block(ctp);
+        if (!ctp) break;
+        dispatch_handler(ctp);
+    }
+    return NULL;
+}
+
 static void *client_thread(void *arg)
 {
     int fd = (int)(intptr_t)arg;
@@ -1083,6 +1236,10 @@ int main(int argc, char **argv)
     pthread_create(&g_ts, NULL, server_thread, NULL);
     pthread_create(&g_tp, NULL, prober_thread, NULL);
     pthread_create(&tl, NULL, listener_thread, NULL);
+    {
+        pthread_t trm;
+        if (pthread_create(&trm, NULL, resmgr_thread, NULL) == 0) pthread_detach(trm);
+    }
 
     while (g_run) sleep(1);
 

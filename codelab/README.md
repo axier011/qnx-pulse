@@ -171,6 +171,36 @@ Trimmed `stats` output:
 You can also speak the protocol by hand: `STATS`, `STREAM 250`, `POLICY FIFO`, `POLICY OTHER`, `STRESS_CPU`,
 `PRIORITY_TEST`, `BURST 5000 4096`, `QUIT` — or a plain `GET /` over HTTP.
 
+### The native device node `/dev/qnxpulse`
+
+Besides TCP, `pulse_agent` is a **QNX resource manager**. `resmgr_thread` creates a dispatch handle
+(`dispatch_create`), fills the POSIX function tables (`iofunc_func_init`, then overrides `io_read` / `io_write`), initialises the
+attributes (`iofunc_attr_init(&attr, S_IFNAM | 0666, 0, 0)`) and registers the name with `resmgr_attach(dpp, &resmgr_attr,
+"/dev/qnxpulse", _FTYPE_ANY, 0, &connect_funcs, &io_funcs, &attr)`; then it loops on `dispatch_block()` / `dispatch_handler()`.
+
+* `io_read` builds the same JSON as `STATS` (`build_json`). A snapshot is stored per open file (extended OCB) and served
+  respecting `ocb->offset`, so `cat` (which reads in chunks) always sees one consistent document.
+* `io_write` parses a text command (`policy fifo|other`, `stress 1|0`, `burst [ms] [bytes]`), trims the newline, applies it and
+  returns the byte count; unknown commands fail with `EINVAL`.
+
+`deploy` checks it for you; you can also try it:
+
+```bash
+python cli/qnx_pulse.py dev                              # cat /dev/qnxpulse inside the VM
+python cli/qnx_pulse.py dev --write "policy other"       # echo "policy other" > /dev/qnxpulse, then cat
+```
+
+```
+[qnx-pulse] cat /dev/qnxpulse OK (native resource manager): policy SCHED_FIFO, 22 samples
+  /dev/qnxpulse (native QNX resource manager) answers `cat`:
+    agent 0.3.0  policy SCHED_OTHER prio 10  samples 201  p50 118.0 us  p99 245.0 us
+```
+
+Or log in over SSH (`ssh -p 2222 qnxuser@127.0.0.1`) and use `cat /dev/qnxpulse` / `echo "stress 1" > /dev/qnxpulse` directly.
+Registering a name in `/dev` needs root: if the agent runs unprivileged (`deploy --no-root`) it prints a warning and only the
+TCP interface (port 9090, used by the CLI, the dashboard and CI) is available. In short: **POSIX device node for local QNX
+integration, TCP socket for remote tooling.**
+
 ## 8. Watch it live
 
 ```bash

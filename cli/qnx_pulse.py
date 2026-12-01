@@ -284,7 +284,7 @@ def cmd_deploy(a) -> int:
     try:
         sudo = f"echo {SSH_PASS} | sudo -S -p '' " if a.root else ""
         run_remote(c, f"echo {SSH_PASS} | sudo -S -p '' slay pulse_agent; slay pulse_agent")
-        time.sleep(0.5)
+        time.sleep(1.5)
         log(f"uploading {AGENT_BIN.name} -> {REMOTE_DIR}")
         try:
             sftp = c.open_sftp()
@@ -310,11 +310,48 @@ def cmd_deploy(a) -> int:
             try:
                 query_stats()
                 log(f"agent is answering on 127.0.0.1:{AGENT_PORT}")
+                try:
+                    d = devnode_status()
+                    log(f"cat /dev/qnxpulse OK (native resource manager): policy {d.get('policy')}, "
+                        f"{d['rtt']['samples_total']} samples")
+                except (PulseError, OSError, KeyError, TypeError) as exc:
+                    log(f"note: /dev/qnxpulse not available ({exc}); TCP interface is unaffected")
                 return 0
             except OSError:
                 pass
         time.sleep(1)
     raise PulseError("agent did not answer on the forwarded port")
+
+
+def devnode_status(write: str | None = None) -> dict:
+    """Talk to the native resource manager /dev/qnxpulse from inside the VM (over SSH)."""
+    c = ssh_connect(10)
+    try:
+        if write:
+            out = run_remote(c, f"echo '{write}' > /dev/qnxpulse")
+            if out.strip():
+                raise PulseError(f"write to /dev/qnxpulse failed: {out.strip()}")
+            time.sleep(0.3)
+        raw = run_remote(c, "cat /dev/qnxpulse")
+    finally:
+        c.close()
+    if not raw.strip():
+        raise PulseError("/dev/qnxpulse returned nothing (is the agent running as root?)")
+    if not raw.lstrip().startswith("{"):
+        raise PulseError("/dev/qnxpulse not available: " + raw.strip().splitlines()[0])
+    return parse_agent_json(raw.strip())
+
+
+def cmd_dev(a) -> int:
+    d = devnode_status(a.write)
+    rtt = d.get("rtt")
+    if not isinstance(rtt, dict):
+        raise PulseError("malformed STATS payload from /dev/qnxpulse")
+    print("  /dev/qnxpulse (native QNX resource manager) answers `cat`:")
+    print(f"    agent {d.get('version')}  policy {d.get('policy')} prio {d.get('priority')}  "
+          f"samples {rtt.get('samples_total')}  p50 {rtt.get('p50_ns', 0) / 1000:.1f} us  "
+          f"p99 {rtt.get('p99_ns', 0) / 1000:.1f} us")
+    return 0
 
 
 # ---- agent client -----------------------------------------------------------
@@ -706,6 +743,9 @@ def main(argv=None) -> int:
     au.add_argument("--wakeup-samples", type=int, default=200)
     au.add_argument("--with-stress", action="store_true", help="run STRESS_CPU (5 s) during the measurement")
     au.add_argument("--json-out", default=None, help="write the full report to this file")
+    dv = add("dev", cmd_dev, "check the native /dev/qnxpulse resource manager (cat/echo inside the VM)")
+    dv.add_argument("--write", default=None, metavar="CMD",
+                    help='first run: echo "CMD" > /dev/qnxpulse (e.g. "policy other", "stress 1", "burst")')
     add("stats", cmd_stats, "print one JSON sample from the agent")
     w = add("watch", cmd_watch, "live terminal view")
     w.add_argument("--period", type=int, default=250)

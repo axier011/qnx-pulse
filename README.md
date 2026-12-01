@@ -32,6 +32,7 @@ while watching the latency distribution react.
 | `ThreadCtl(_NTO_TCTL_RUNMASK)` | pin the 3 test threads to one CPU so inversion can really happen |
 | `/proc`, `devctl(DCMD_PROC_INFO / _TIDSTATUS / _MAPDEBUG_BASE)`, `/proc/vm/stats` | live process table and memory |
 | Syspage (`asinfo`) | total RAM |
+| **Resource manager**: `dispatch_create` / `iofunc_func_init` / `resmgr_attach` / `io_read` / `io_write` | the native device node `/dev/qnxpulse` |
 
 ## Prerequisites
 
@@ -77,6 +78,28 @@ Measured on QNX 8.0 in QEMU (WHPX, 4 vCPUs): the periodic 50 ms probe during 5 s
 ```
 
 (Absolute numbers depend on your host; the *shape* is the point.)
+
+## Dual interface: native `/dev/qnxpulse` + TCP `:9090`
+
+The agent is also a **QNX resource manager** (`<sys/dispatch.h>`, `<sys/iofunc.h>`): a dedicated thread calls
+`dispatch_create()`, `iofunc_func_init()`, `iofunc_attr_init()` and `resmgr_attach(... "/dev/qnxpulse" ...)` and serves
+`io_read` / `io_write`. Any QNX program (or a shell) can use it with plain POSIX I/O, no sockets:
+
+```sh
+# inside the QNX VM
+cat /dev/qnxpulse                      # the full STATS JSON (RTT percentiles, policy, load, /proc telemetry)
+echo "policy other" > /dev/qnxpulse    # hot-switch scheduling: policy fifo | policy other
+echo "stress 1"     > /dev/qnxpulse    # CPU + IPC stress (5 s);  "stress 0" stops it
+echo "burst"        > /dev/qnxpulse    # IPC burst [ms] [bytes]
+```
+
+| Interface | For | Notes |
+|---|---|---|
+| `/dev/qnxpulse` (resource manager) | local integration inside QNX | needs root to register the name; if it fails the agent prints a warning and keeps serving TCP |
+| TCP `:9090` (forwarded by QEMU) | CLI, dashboard, CI | unchanged protocol |
+
+Each `cat` takes a consistent JSON snapshot per open file (kept in an extended OCB), so partial `read()`s and `lseek()` work.
+From the host: `python cli/qnx_pulse.py dev [--write "policy other"]` (also run automatically at the end of `deploy`).
 
 ## Determinism audit (CI gate)
 
@@ -134,7 +157,7 @@ well under a millisecond. Use `--profile hardware` there.
 ## Layout
 
 * `agent/pulse_agent.c` – native agent. TCP commands: `STATS`, `STREAM [ms]`, `POLICY FIFO|OTHER`, `STRESS_CPU`, `PRIORITY_TEST`, `WAKEUP_TEST [period_us] [samples]`, `BURST [ms] [bytes]`.
-* `cli/qnx_pulse.py` – `doctor build boot deploy up down stop stats watch policy stress priority-test wakeup-test audit burst dashboard`.
+* `cli/qnx_pulse.py` – `doctor build boot deploy up down stop stats watch policy stress priority-test wakeup-test audit dev burst dashboard`.
 * `dashboard/` – Flask API (`/api/stats|stream|policy|stress|priority-test|burst|report|up|down`) and a dependency-free HTML/canvas UI.
 * `codelab/README.md` – step-by-step tutorial (English).
 
