@@ -229,6 +229,8 @@ Expected output:
   inversion avoided: True  (max latency x86.8 without inheritance)
 ```
 
+> **Note:** the dashboard capture below (`341 µs` vs `36.92 ms` = `108.2×`) comes from a different live run than this text example (`86.8×`). Each run draws its own 20-message trials, so the ratio varies between runs (see the main README); the shape does not.
+
 ![Priority inheritance proof: max 341 us with inheritance vs 36.92 ms without, 108.2x](../docs/images/03_priority_inheritance_proof.png)
 
 Reading it: the 300 µs floor is the artificial work the server does. With inheritance the server is observed at priority **25**

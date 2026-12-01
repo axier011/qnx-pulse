@@ -261,30 +261,45 @@ def wait_ssh(timeout: int) -> None:
     raise PulseError(f"QNX did not become reachable over SSH: {last}")
 
 
+def ssh_session_error(exc: Exception) -> "PulseError":
+    return PulseError(f"SSH session/SFTP error on {SSH_HOST}:{SSH_PORT}: {exc}")
+
+
 def run_remote(c, cmd: str, timeout: float = 30) -> str:
-    _, o, e = c.exec_command(cmd, timeout=timeout)
-    out = o.read().decode(errors="replace")
-    o.channel.recv_exit_status()
-    return out + e.read().decode(errors="replace")
+    import paramiko
+    try:
+        _, o, e = c.exec_command(cmd, timeout=timeout)
+        out = o.read().decode(errors="replace")
+        o.channel.recv_exit_status()
+        return out + e.read().decode(errors="replace")
+    except paramiko.SSHException as exc:
+        raise ssh_session_error(exc) from None
 
 
 def cmd_deploy(a) -> int:
     if not AGENT_BIN.exists():
         cmd_build(a)
+    import paramiko
     c = ssh_connect()
     try:
         sudo = f"echo {SSH_PASS} | sudo -S -p '' " if a.root else ""
         run_remote(c, f"echo {SSH_PASS} | sudo -S -p '' slay pulse_agent; slay pulse_agent")
         time.sleep(0.5)
         log(f"uploading {AGENT_BIN.name} -> {REMOTE_DIR}")
-        sftp = c.open_sftp()
-        sftp.put(str(AGENT_BIN), f"{REMOTE_DIR}/pulse_agent")
-        sftp.close()
+        try:
+            sftp = c.open_sftp()
+            sftp.put(str(AGENT_BIN), f"{REMOTE_DIR}/pulse_agent")
+            sftp.close()
+        except paramiko.SSHException as exc:
+            raise ssh_session_error(exc) from None
         args = f"-i {a.interval} -s {a.payload} -r {a.prio}"
         log("starting agent " + ("as root (sudo: full /proc view, free RT priorities)" if a.root
                                  else "as an unprivileged user (limited /proc view)"))
-        c.exec_command(f"chmod +x {REMOTE_DIR}/pulse_agent; cd {REMOTE_DIR}; "
-                       f"{sudo}nohup ./pulse_agent {args} > pulse_agent.log 2>&1 &")
+        try:
+            c.exec_command(f"chmod +x {REMOTE_DIR}/pulse_agent; cd {REMOTE_DIR}; "
+                           f"{sudo}nohup ./pulse_agent {args} > pulse_agent.log 2>&1 &")
+        except paramiko.SSHException as exc:
+            raise ssh_session_error(exc) from None
     finally:
         # don't close before the remote shell has forked the agent
         time.sleep(1)
@@ -371,20 +386,41 @@ def cmd_stress(_a) -> int:
     return 0
 
 
+def require_num(obj, key: str, ctx: str):
+    """obj[key] must exist and be a real number (bool is rejected); PulseError otherwise."""
+    if (not isinstance(obj, dict) or key not in obj
+            or not isinstance(obj[key], (int, float)) or isinstance(obj[key], bool)):
+        raise PulseError(f"malformed {ctx} payload from agent (invalid or missing '{key}')")
+    return obj[key]
+
+
 def priority_result(resp: dict) -> dict:
     """Validated priority_test payload, or PulseError."""
+    ctx = "priority_test"
     if "error" in resp:
         raise PulseError(str(resp["error"]))
     r = resp.get("priority_test")
     if isinstance(r, dict) and "error" in r:
         raise PulseError(str(r["error"]))
-    need = ("name", "min_us", "mean_us", "max_us", "server_prio_seen")
-    if (not isinstance(r, dict) or not isinstance(r.get("trials"), list) or not r["trials"]
-            or len(r["trials"]) < 3
-            or not all(isinstance(t, dict) and all(k in t for k in need) for t in r["trials"])
-            or not all(k in r for k in ("inversion_avoided", "slowdown_without_inheritance", "verdict"))):
+    if (not isinstance(r, dict) or not isinstance(r.get("trials"), list) or len(r["trials"]) < 3
+            or not all(isinstance(t, dict) and isinstance(t.get("name"), str) for t in r["trials"])):
         raise PulseError("malformed priority_test payload from agent")
+    for t in r["trials"]:
+        for k in ("min_us", "mean_us", "max_us", "server_prio_seen"):
+            require_num(t, k, ctx)
+    if not isinstance(r.get("inversion_avoided"), bool):
+        raise PulseError("malformed priority_test payload from agent (invalid or missing 'inversion_avoided')")
+    require_num(r, "slowdown_without_inheritance", ctx)
+    for k in ("speedup_ratio", "ratio"):
+        if k in r:
+            require_num(r, k, ctx)
+    if not isinstance(r.get("verdict"), str):
+        raise PulseError("malformed priority_test payload from agent (invalid or missing 'verdict')")
     return r
+
+
+WAKEUP_KEYS = ("period_us", "samples", "priority", "min_jitter_us", "mean_jitter_us", "stddev_us",
+               "p50_jitter_us", "p99_jitter_us", "max_jitter_us")
 
 
 def wakeup_result(resp: dict) -> dict:
@@ -394,11 +430,33 @@ def wakeup_result(resp: dict) -> dict:
     w = resp.get("wakeup_test")
     if isinstance(w, dict) and "error" in w:
         raise PulseError("wakeup test: " + str(w["error"]))
-    need = ("period_us", "samples", "priority", "min_jitter_us", "mean_jitter_us", "stddev_us",
-            "p50_jitter_us", "p99_jitter_us", "max_jitter_us")
-    if not isinstance(w, dict) or not all(k in w for k in need):
+    if not isinstance(w, dict):
         raise PulseError("malformed wakeup_test payload from agent")
+    for k in WAKEUP_KEYS:
+        require_num(w, k, "wakeup_test")
     return w
+
+
+RTT_KEYS = ("samples_total", "p50_ns", "p90_ns", "p99_ns", "p999_ns", "mean_ns", "stddev_ns",
+            "min_ns", "max_ns", "window_min_ns", "window_max_ns", "jitter_ns", "policy_window")
+
+
+def stats_for_audit(st: dict) -> dict:
+    """Validate a STATS document for `audit`; returns the rtt dict."""
+    if not isinstance(st, dict):
+        raise PulseError("malformed STATS payload from agent")
+    if not isinstance(st.get("policy"), str) or not st["policy"]:
+        raise PulseError("malformed STATS payload from agent (invalid or missing 'policy')")
+    if not isinstance(st.get("priority"), int) or isinstance(st.get("priority"), bool):
+        raise PulseError("malformed STATS payload from agent (invalid or missing 'priority')")
+    if "version" not in st or not isinstance(st["version"], str):
+        st["version"] = "unknown"
+    rtt = st.get("rtt")
+    if not isinstance(rtt, dict):
+        raise PulseError("malformed STATS payload from agent")
+    for k in RTT_KEYS:
+        require_num(rtt, k, "STATS")
+    return rtt
 
 
 def cmd_priority(_a) -> int:
@@ -453,11 +511,7 @@ def cmd_audit(a) -> int:
     if a.with_stress:
         time.sleep(5.3)                       # let the stress window end so its samples are in the ring
     st = query_stats()
-    rtt = st.get("rtt")
-    if not isinstance(rtt, dict) or not all(k in rtt for k in (
-            "p50_ns", "p90_ns", "p99_ns", "p999_ns", "mean_ns", "stddev_ns", "window_min_ns",
-            "window_max_ns", "jitter_ns", "policy_window")):
-        raise PulseError("malformed STATS payload from agent")
+    rtt = stats_for_audit(st)
     c_ipc = rtt["p99_ns"] / 1000.0
     j_wk = wk["p99_jitter_us"]
     trial = pt["trials"][1]                   # inheritance ON, medium hog running
@@ -475,7 +529,7 @@ def cmd_audit(a) -> int:
     ok = all(c[1] for c in checks)
 
     line = "=" * 74
-    print(f"\n{line}\n  qnx-pulse  DETERMINISM CERTIFICATION   (QNX SDP 8.0, agent {st.get('version')})\n{line}")
+    print(f"\n{line}\n  qnx-pulse  DETERMINISM CERTIFICATION   (QNX SDP 8.0, agent {st['version']})\n{line}")
     print(f"  Target Profile         : {prof['label']}  (--profile {a.profile})")
     print(f"  policy under test      : {st['policy']} prio {st['priority']}   "
           f"stress: {'CPU x4 + IPC burst' if a.with_stress else 'none'}")
@@ -514,7 +568,10 @@ def cmd_audit(a) -> int:
         "timestamp_ns": st.get("timestamp_ns"),
     }
     if a.json_out:
-        Path(a.json_out).write_text(json.dumps(report, indent=2), encoding="utf-8")
+        try:
+            Path(a.json_out).write_text(json.dumps(report, indent=2), encoding="utf-8")
+        except OSError as exc:
+            raise PulseError(f"failed to write audit report to {a.json_out}: {exc}") from None
         log(f"report written to {a.json_out}")
     return 0 if ok else 1
 
@@ -534,10 +591,28 @@ def spark(vals, width=60) -> str:
     return "".join(bars[int((v - lo) / span * (len(bars) - 1))] for v in vals)
 
 
+def validate_watch(d: dict):
+    """Validate the fields `watch` renders; PulseError instead of KeyError/TypeError."""
+    r, s_, ch = d.get("rtt"), d.get("system"), d.get("channel")
+    if not isinstance(r, dict) or not isinstance(s_, dict) or not isinstance(ch, dict):
+        raise PulseError("malformed STATS payload from agent")
+    for k in ("last_ns", "p50_ns", "p99_ns", "p999_ns", "window_min_ns", "window_max_ns",
+              "jitter_ns", "stddev_ns", "samples_total", "errors"):
+        require_num(r, k, "STATS")
+    if (not isinstance(r.get("recent_us"), list)
+            or not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in r["recent_us"])):
+        raise PulseError("malformed STATS payload from agent (invalid or missing 'recent_us')")
+    for k in ("processes", "threads", "cpus", "mem_free_bytes", "mem_total_bytes", "uptime_s"):
+        require_num(s_, k, "STATS")
+    if "rt_sched" not in ch:
+        raise PulseError("malformed STATS payload from agent (invalid or missing 'rt_sched')")
+    return r, s_
+
+
 def cmd_watch(a) -> int:
     try:
         for d in stream_stats(a.period):
-            r, s = d["rtt"], d["system"]
+            r, s = validate_watch(d)
             os.system("cls" if os.name == "nt" else "clear")
             print("qnx-pulse  |  QNX message-passing RTT (MsgSend -> MsgReply)\n")
             print(f"  {spark(r['recent_us'])}")
