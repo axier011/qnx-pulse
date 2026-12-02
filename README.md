@@ -5,6 +5,9 @@
 *poke the kernel live*: flip the scheduling policy, saturate the CPU, and run a priority-inheritance experiment
 while watching the latency distribution react.
 
+> **🔴 Live demo:** <https://qnx-pulse.axiergonzalez.es/> — the deployed dashboard, viewable straight from your
+> browser without setting up the local environment (subject to service availability).
+
 ## See it without a QNX license
 
 | WCRT certification: `[PASS] CERTIFIED DETERMINISTIC` | `SCHED_FIFO` vs `SCHED_OTHER` on the live dashboard | Native priority inheritance |
