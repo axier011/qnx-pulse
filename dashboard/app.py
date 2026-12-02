@@ -19,7 +19,10 @@ Endpoints
 from __future__ import annotations
 
 import argparse
+import functools
+import hmac
 import json
+import os
 import sys
 import threading
 import time
@@ -71,6 +74,45 @@ def _up() -> None:
 
 def _down() -> None:
     core.cmd_down(argparse.Namespace())
+
+
+def _admin_token() -> str:
+    return os.environ.get("QNX_PULSE_ADMIN_TOKEN", "")
+
+
+def _public_demo() -> bool:
+    return os.environ.get("QNX_PULSE_PUBLIC_DEMO", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _presented_token() -> str:
+    auth = request.headers.get("Authorization", "")
+    if auth[:7].lower() == "bearer ":
+        return auth[7:].strip()
+    return request.headers.get("X-QNX-Pulse-Token", "").strip()
+
+
+def protected(destructive: bool = False):
+    """Guard a mutating endpoint.
+
+    QNX_PULSE_ADMIN_TOKEN set -> the token is required (401 if missing, 403 if wrong).
+    QNX_PULSE_PUBLIC_DEMO=1 without a token -> destructive endpoints (up/down) answer 403.
+    Neither set -> unchanged local behaviour.
+    """
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(*a, **kw):
+            token = _admin_token()
+            if token:
+                given = _presented_token()
+                if not given:
+                    return jsonify(error="admin token required (X-QNX-Pulse-Token or Authorization: Bearer)"), 401
+                if not hmac.compare_digest(given.encode(), token.encode()):
+                    return jsonify(error="invalid admin token"), 403
+            elif destructive and _public_demo():
+                return jsonify(error="disabled in public demo mode"), 403
+            return fn(*a, **kw)
+        return wrapper
+    return deco
 
 
 def _agent_error(e: Exception):
@@ -137,6 +179,7 @@ def create_app() -> Flask:
                         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
     @app.post("/api/burst")
+    @protected()
     def burst():
         try:
             return jsonify(core.send_burst(5000, 4096))
@@ -150,6 +193,7 @@ def create_app() -> Flask:
             return _agent_error(e)
 
     @app.post("/api/policy")
+    @protected()
     def policy():
         want = str((request.get_json(silent=True) or {}).get("policy", "")).lower()
         if want not in ("fifo", "other"):
@@ -157,10 +201,12 @@ def create_app() -> Flask:
         return _agent("POLICY " + want)
 
     @app.post("/api/stress")
+    @protected()
     def stress():
         return _agent("STRESS_CPU")
 
     @app.post("/api/priority-test")
+    @protected()
     def priority_test():
         return _agent("PRIORITY_TEST", 60)
 
@@ -178,12 +224,18 @@ def create_app() -> Flask:
                         headers={"Content-Disposition": "attachment; filename=qnx-pulse-report.json"})
 
     @app.post("/api/up")
+    @protected(destructive=True)
     def up():
-        return jsonify(started=_run_job("up", _up)), 202
+        if not _run_job("up", _up):
+            return jsonify(started=False, error="another job is already running"), 409
+        return jsonify(started=True), 202
 
     @app.post("/api/down")
+    @protected(destructive=True)
     def down():
-        return jsonify(started=_run_job("down", _down)), 202
+        if not _run_job("down", _down):
+            return jsonify(started=False, error="another job is already running"), 409
+        return jsonify(started=True), 202
 
     return app
 
