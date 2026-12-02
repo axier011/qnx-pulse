@@ -54,6 +54,22 @@ python cli/qnx_pulse.py up              # qcc build + boot QNX in QEMU + deploy 
 python cli/qnx_pulse.py dashboard       # http://127.0.0.1:8765
 ```
 
+Local dashboard: <http://127.0.0.1:8765> · Public live demo: <https://qnx-pulse.axiergonzalez.es>
+
+### Public demo mode and API protection
+
+Both settings are optional environment variables read by `dashboard/app.py`; with neither set, behaviour is
+unchanged for local use.
+
+| Variable | Effect |
+|---|---|
+| `QNX_PULSE_PUBLIC_DEMO=1` | `POST /api/up` and `POST /api/down` answer `403` `{"error": "disabled in public demo mode"}`. Read endpoints and the experiments (`policy`, `stress`, `burst`, `priority-test`) stay open. |
+| `QNX_PULSE_ADMIN_TOKEN=<secret>` | The mutating routes `/api/down`, `/api/up`, `/api/policy`, `/api/stress`, `/api/burst` and `/api/priority-test` require the token in `X-QNX-Pulse-Token` or `Authorization: Bearer <secret>`: `401` if missing, `403` if wrong (JSON `{"error": ...}`). When a token is set it applies to every one of these routes and takes precedence over the demo-mode block. |
+
+`/api/up` and `/api/down` return `409 Conflict` if another job is already running. The bundled web UI does not send a
+token, so with `QNX_PULSE_ADMIN_TOKEN` set its protected buttons will get `401`; use the token from scripts/curl or
+put the UI behind a reverse proxy that injects it.
+
 ### Live experiments (dashboard buttons, or CLI)
 
 ```bash
