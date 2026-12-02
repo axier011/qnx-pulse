@@ -243,7 +243,7 @@ def ssh_connect(timeout: float = 15):
     except paramiko.ssh_exception.AuthenticationException:
         raise PulseError(f"SSH authentication failed on {SSH_HOST}:{SSH_PORT} "
                          "\u2014 check QNX_PULSE_USER and QNX_PULSE_PASSWORD") from None
-    except paramiko.SSHException as exc:
+    except (paramiko.SSHException, EOFError) as exc:
         raise PulseError(f"SSH protocol error on {SSH_HOST}:{SSH_PORT} "
                          f"(is sshd running on that port?): {exc}") from None
     return c
@@ -275,7 +275,7 @@ def run_remote(c, cmd: str, timeout: float = 30) -> str:
         out = o.read().decode(errors="replace")
         o.channel.recv_exit_status()
         return out + e.read().decode(errors="replace")
-    except paramiko.SSHException as exc:
+    except (paramiko.SSHException, EOFError) as exc:
         raise ssh_session_error(exc) from None
 
 
@@ -293,7 +293,7 @@ def cmd_deploy(a) -> int:
             sftp = c.open_sftp()
             sftp.put(str(AGENT_BIN), f"{REMOTE_DIR}/pulse_agent")
             sftp.close()
-        except (paramiko.SSHException, paramiko.SFTPError, OSError) as exc:
+        except (paramiko.SSHException, paramiko.SFTPError, EOFError, OSError) as exc:
             raise ssh_session_error(exc) from None
         args = f"-i {a.interval} -s {a.payload} -r {a.prio}"
         log("starting agent " + ("as root (sudo: full /proc view, free RT priorities)" if a.root
@@ -301,7 +301,7 @@ def cmd_deploy(a) -> int:
         try:
             c.exec_command(f"chmod +x {REMOTE_DIR}/pulse_agent; cd {REMOTE_DIR}; "
                            f"{sudo}nohup ./pulse_agent {args} > pulse_agent.log 2>&1 &")
-        except paramiko.SSHException as exc:
+        except (paramiko.SSHException, EOFError) as exc:
             raise ssh_session_error(exc) from None
     finally:
         # don't close before the remote shell has forked the agent
